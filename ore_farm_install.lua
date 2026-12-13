@@ -1098,6 +1098,13 @@ local function pass()
       return
     end
   end
+  for _, packet in pairs(state.packets) do
+    if not packet.result and packet.id == state.target.id and perfect(packet) then
+      packet.result, packet.job = true, state.target.job
+      finishCulture()
+      return
+    end
+  end
   local beds = maintainBeds()
   if not beds then return end
   if startCulture(beds) then
@@ -1141,7 +1148,7 @@ local function pass()
       local active = state.target.id == crop.id
       local reason = rejection(crop)
       if reason or crop.size >= harvestStage(crop.id) then
-        local result = active and state.started and perfect(crop) and state.target.job or nil
+        local result = active and perfect(crop) and state.target.job or nil
         local collected = cut(cell, crop, not reason, result, reason)
         if result and collected and collected > 0 and storage.flush() > 0 then
           finishCulture()
