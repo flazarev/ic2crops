@@ -8,6 +8,7 @@ return {
   cells = {"P", "C", "P", "C", "P", "C", "P", "C", "P"},
   route = {7, 8, 9, 6, 5, 4, 1, 2, 3},
   parents = {5, 1, 3, 7, 9},
+  children = {2, 4, 6, 8},
   neighbors = {[2] = {1, 3, 5}, [4] = {1, 5, 7}, [6] = {3, 5, 9}, [8] = {5, 7, 9}},
   center = 5,
   pickupDelay = 1,
@@ -638,16 +639,22 @@ local function findHoe()
   end
 end
 
-local function recoverEquippedTool()
+local function equipTrowel()
+  local trowel = machine.selectItem(config.trowel)
+  if trowel then
+    equipSlot(trowel)
+    return
+  end
   for slot = 1, robot.inventorySize() do
     if robot.count(slot) == 0 then
-      robot.select(slot)
-      if not inventory.equip() then return end
+      equipSlot(slot)
       local item = inventory.getStackInInternalSlot(slot)
-      if item and item.name ~= config.trowel and not farm.isHoe(item) then equipSlot(slot) end
+      equipSlot(slot)
+      assert(item and item.name == config.trowel, "Положи лопатку IC2 в слот инструмента или инвентарь")
       return
     end
   end
+  error("Не удалось проверить лопатку IC2: освободи один слот инвентаря", 0)
 end
 
 local pendingRepair, pendingSecond = {}, {}
@@ -721,9 +728,39 @@ local function record(cell, crop, action)
   print(line)
 end
 
+local vacuumDirty, looseSeedRisk = false, true
+
+local function clearWeed(cell)
+  local stickSlot = sticks(2, cell)
+  machine.go(cell)
+  for _ = 1, 3 do
+    local crop = scan(cell)
+    if not crop or crop.id ~= "weed" then return repair(cell, stickSlot) end
+    if machine.block(down) ~= config.sticks then return repair(cell, stickSlot) end
+    local revoked = scan(cell, "revoke")
+    if not revoked or revoked.id ~= "weed" then return false end
+    pcall(robot.useDown, down, false)
+    vacuumDirty = true
+    local current = scan(cell)
+    if not current or current.id ~= "weed" then
+      if config.cells[cell] == "C" then pendingSecond[cell] = true end
+      return repair(cell, stickSlot)
+    end
+    os.sleep(0.35)
+  end
+  if not pendingRepair[cell] then print(("Сорняк в клетке %d остался. Повторю прополку в следующем проходе."):format(cell)) end
+  pendingRepair[cell] = "сорняк"
+  return false
+end
+
 local function cut(cell, expected, keep, result)
-  storage.collect()
-  storage.reserveHarvest()
+  if expected.id == "weed" then return clearWeed(cell) and 0 or nil end
+  if not storage.harvestSpace() then storage.flush() end
+  assert(storage.harvestSpace(), "Для снятия растения нужны два свободных слота робота")
+  if keep and looseSeedRisk then
+    storage.collect()
+    vacuumDirty, looseSeedRisk = false, false
+  end
   local stickSlot = sticks(3, cell)
   machine.go(cell)
   local crop = scan(cell)
@@ -731,28 +768,30 @@ local function cut(cell, expected, keep, result)
     repair(cell, stickSlot)
     return
   end
-  if not crop or not same(crop, expected) or crop.size < expected.size or not scan(cell, "revoke") then return end
-  if crop.id == "weed" then
-    local trowel = assert(machine.selectItem(config.trowel), "Нужна садовая лопатка IC2")
-    if not use(trowel) then return end
-  else
-    local swung, hit = robot.swingDown(down)
-    if not swung or (hit and hit ~= "block") then return end
-  end
+  if not crop or not same(crop, expected) or crop.size < expected.size then return end
+  local revoked = scan(cell, "revoke")
+  if not revoked or not same(revoked, crop) or revoked.size < expected.size then return end
+  if not robot.swingDown(down) then return end
+  vacuumDirty = true
+  if config.cells[cell] == "C" then pendingSecond[cell] = true end
   local restored = repair(cell, stickSlot)
   local after = scan(cell)
   local verified = restored and after and not same(after, crop)
-  local collected = storage.collect(verified and keep and crop or nil, verified and result or nil)
-  if crop.id ~= "weed" then
-    local action = (not verified or not keep) and "отбраковка" or result and "результат" or "буфер"
-    record(cell, crop, action .. " семян=" .. collected)
+  local collected = 0
+  if verified and keep then
+    collected = storage.collect(crop, result)
+    vacuumDirty, looseSeedRisk = false, false
+  else
+    looseSeedRisk = true
   end
+  local action = (not verified or not keep) and "отбраковка" or result and "результат" or "буфер"
+  record(cell, crop, action .. (keep and " семян=" .. collected or ""))
   return collected
 end
 
 local function snapshot()
   local beds = {}
-  for _, cell in ipairs(config.route) do
+  for cell = 1, #config.cells do
     beds[cell] = scan(cell)
   end
   return beds
@@ -762,7 +801,7 @@ local warnedMissing
 local function maintainBeds()
   local beds = snapshot()
   local missing = 0
-  for _, cell in ipairs(config.route) do
+  for cell = 1, #config.cells do
     if not beds[cell] then missing = missing + 1 end
   end
   if missing > 1 then
@@ -775,7 +814,9 @@ local function maintainBeds()
     if not beds[cell] or pendingRepair[cell] then
       machine.go(cell)
       local block = machine.block(down)
-      if (pendingRepair[cell] or block == air or block == tallGrass or block == farmland)
+      if beds[cell] and beds[cell].id == "weed" then
+        if clearWeed(cell) then beds[cell] = scan(cell) end
+      elseif (pendingRepair[cell] or block == air or block == tallGrass or block == farmland)
         and repair(cell) then beds[cell] = scan(cell) end
       if not beds[cell] or pendingRepair[cell] then return end
     end
@@ -784,20 +825,28 @@ local function maintainBeds()
 end
 
 local function choose(accept)
-  local slot, packet
-  for index, candidate in pairs(state.packets) do
-    if not candidate.result and strong(candidate) and accept(candidate) and better(candidate, packet) then
-      slot, packet = index, candidate
+  local slot, packet, held
+  for index, candidate in pairs(storage.pendingSeeds()) do
+    if not candidate.job and robot.count(index) > 0 and strong(candidate)
+      and accept(candidate) and better(candidate, packet) then
+      slot, packet, held = index, candidate, true
     end
   end
-  return slot, packet
+  for index, candidate in pairs(state.packets) do
+    if not candidate.result and strong(candidate) and accept(candidate) and better(candidate, packet)
+      and (not held or not same(candidate, packet)) then
+      slot, packet, held = index, candidate, false
+    end
+  end
+  return slot, packet, held
 end
 
-local function plant(cell, previous, slot, packet)
+local function plant(cell, previous, slot, packet, held)
   if previous.id ~= "" then
     if cut(cell, previous, false) == nil then return false end
   end
-  local itemSlot = storage.take(slot, packet)
+  if held and storage.pendingSeeds()[slot] ~= packet then return false end
+  local itemSlot = held and slot or storage.take(slot, packet)
   machine.go(cell)
   for _ = 1, 3 do
     local current = scan(cell)
@@ -806,28 +855,26 @@ local function plant(cell, previous, slot, packet)
     elseif not current or (current.id ~= "" and current.id ~= "weed") then
       break
     elseif current.id == "weed" then
-      local trowel = assert(machine.selectItem(config.trowel), "Нужна садовая лопатка IC2")
-      scan(cell, "revoke")
-      use(trowel)
+      if not clearWeed(cell) then break end
     else
       local before = robot.count(itemSlot)
       use(itemSlot)
       if robot.count(itemSlot) == before - 1 then
         current = scan(cell)
         if not current or not same(current, packet) then
-          storage.discardPacket(packet)
+          if held then storage.quarantine(itemSlot) else storage.discardPacket(packet) end
           print(("Клетка %d: посаженное семя не подтверждено, остаток пакета отправлен в МЭ"):format(cell))
           return false
         end
+        if held then storage.usedSeed(itemSlot) end
         record(cell, current, "посадка")
-        machine.home()
         return true
       end
     end
     os.sleep(0.35)
   end
-  storage.returnSeed(itemSlot, packet)
-  print(("Клетка %d: посадка отложена, семя возвращено в буфер"):format(cell))
+  if not held then storage.returnSeed(itemSlot, packet) end
+  print(("Клетка %d: посадка отложена"):format(cell))
   return false
 end
 
@@ -835,9 +882,9 @@ if not state.target then
   print("Сначала выбери культуру через upper.lua select")
   return
 end
-recoverEquippedTool()
-assert(machine.selectItem(config.trowel), "Положи лопатку IC2 во внутренний инвентарь или слот инструмента")
-storage.collect()
+equipTrowel()
+storage.compact()
+storage.refillSticks()
 sticks(3)
 
 local stage = stageArg and tonumber(stageArg)
@@ -866,8 +913,8 @@ local function startCulture(beds)
     return
   end
 
-  local slot, first = choose(function(seed) return seed.id == id end)
-  if slot and plant(config.center, center, slot, first) then
+  local slot, first, held = choose(function(seed) return seed.id == id end)
+  if slot and plant(config.center, center, slot, first, held) then
     if not state.started then print("Выбранная культура посажена в центре: " .. id) end
     state.started = true
     storage.save()
@@ -926,15 +973,16 @@ local function pass()
     end
   end
 
-  for _, cell in ipairs(config.route) do
+  for cell = 1, #config.cells do
     local crop = beds[cell]
     if crop.id == "weed" then
-      cut(cell, crop, false)
-    elseif config.cells[cell] == "C" and crop.id == "" then
-      machine.go(cell)
-      local fresh = scan(cell)
-      if fresh and fresh.id == "" then repair(cell) end
-    elseif config.cells[cell] == "C" then
+      clearWeed(cell)
+    end
+  end
+
+  for _, cell in ipairs(config.children) do
+    local crop = scan(cell)
+    if crop and crop.id ~= "" and crop.id ~= "weed" and not pendingRepair[cell] then
       local active = state.target.id == crop.id
       local reject = not active or not strong(crop)
       local target = config.targets[crop.id]
@@ -942,7 +990,7 @@ local function pass()
         local result = active and state.started and perfect(crop) and state.target.job or nil
         local keep = result or (not reject and (not state.started or needsParentSeed(beds, crop)))
         local collected = cut(cell, crop, keep, result)
-        if result and collected and collected > 0 then
+        if result and collected and collected > 0 and storage.flush() > 0 then
           finishCulture()
           return
         end
@@ -950,18 +998,19 @@ local function pass()
     end
   end
 
+  beds = maintainBeds()
+  if not beds then return end
+  if not state.started then startCulture(beds) end
   if state.started then
-    beds = maintainBeds()
-    if not beds then return end
     -- За один проход меняем максимум одного родителя, чтобы сохранять соседей для скрещивания.
     for _, cell in ipairs(config.parents) do
       if cell ~= config.center then
         local crop = beds[cell]
-        local slot, packet = choose(function(seed)
+        local slot, packet, held = choose(function(seed)
           return seed.id == state.target.id
             and (crop.id ~= seed.id or improves(seed, crop))
         end)
-        if slot and plant(cell, crop, slot, packet) then break end
+        if slot and plant(cell, crop, slot, packet, held) then break end
       end
     end
   end
@@ -969,10 +1018,18 @@ end
 
 repeat
   pass()
-  machine.home()
-  if state.target and not machine.selectItem(config.sticks, 8) then storage.refillSticks() end
+  if vacuumDirty then
+    storage.collect()
+    vacuumDirty, looseSeedRisk = false, false
+  end
+  storage.flush()
+  if state.target and not machine.selectItem(config.sticks, 8) then
+    storage.compact()
+    if not machine.selectItem(config.sticks, 8) then storage.refillSticks() end
+  end
   if mode == "run" and state.target then os.sleep(3) end
 until mode ~= "run" or not state.target
+machine.home()
 ]=],
   ["buffer.lua"] = [=[
 local serialization = require("serialization")
@@ -981,6 +1038,7 @@ local statePath = "/home/ore_farm/breeding.state"
 return function(machine, config, isHoe)
   local robot, inv, sides = machine.robot, machine.inventory, machine.sides
   local storage = {}
+  local pending, rejected = {}, {}
   local state = {packets = {}, order = 0}
   local input = io.open(statePath, "r")
   if input then
@@ -1035,7 +1093,8 @@ return function(machine, config, isHoe)
     local slots = {}
     for slot = 1, robot.inventorySize() do
       local stack = inv.getStackInInternalSlot(slot)
-      if stack and stack.name ~= config.sticks and stack.name ~= config.trowel and not isHoe(stack) then
+      if stack and not pending[slot] and stack.name ~= config.sticks
+        and stack.name ~= config.trowel and not isHoe(stack) then
         slots[#slots + 1] = {slot = slot, name = stack.name}
       end
     end
@@ -1044,7 +1103,10 @@ return function(machine, config, isHoe)
 
   local function vacant()
     for slot = 1, robot.inventorySize() do
-      if robot.count(slot) == 0 then return slot end
+      if robot.count(slot) == 0 then
+        pending[slot], rejected[slot] = nil, nil
+        return slot
+      end
     end
   end
 
@@ -1116,13 +1178,13 @@ return function(machine, config, isHoe)
     end
   end
 
-  function storage.reserveHarvest()
+  function storage.harvestSpace()
     storage.compact()
     local free = 0
     for slot = 1, robot.inventorySize() do
       if robot.count(slot) == 0 then free = free + 1 end
     end
-    assert(free >= 2, "Для снятия растения нужны два свободных слота робота")
+    return free >= 2
   end
 
   function storage.check()
@@ -1153,7 +1215,10 @@ return function(machine, config, isHoe)
   local function unload(slots)
     if #slots == 0 then return end
     atWaste(function(side, size)
-      for _, slot in ipairs(slots) do deposit(side, size, slot) end
+      for _, slot in ipairs(slots) do
+        deposit(side, size, slot)
+        rejected[slot] = nil
+      end
     end)
   end
 
@@ -1200,7 +1265,6 @@ return function(machine, config, isHoe)
       end
       if pass == 1 then os.sleep(0.35) end
     end
-    machine.home()
     return complete
   end
 
@@ -1237,6 +1301,44 @@ return function(machine, config, isHoe)
     if robot.count(itemSlot) > 0 then storeSeeds({itemSlot}, packet, nil) end
   end
 
+  function storage.pendingSeeds()
+    return pending
+  end
+
+  function storage.usedSeed(slot)
+    if robot.count(slot) == 0 then pending[slot] = nil end
+  end
+
+  function storage.quarantine(slot)
+    pending[slot], rejected[slot] = nil, true
+  end
+
+  function storage.flush()
+    local batches, byBatch = {}, {}
+    for slot, batch in pairs(pending) do
+      if robot.count(slot) > 0 then
+        local slots = byBatch[batch]
+        if not slots then
+          slots = {}
+          byBatch[batch] = slots
+          batches[#batches + 1] = batch
+        end
+        slots[#slots + 1] = slot
+      end
+    end
+    local resultCount = 0
+    for _, batch in ipairs(batches) do
+      local slots = byBatch[batch]
+      local count = storeSeeds(slots, batch, batch.job)
+      for _, slot in ipairs(slots) do pending[slot] = nil end
+      if batch.job then resultCount = resultCount + count end
+    end
+    local waste = {}
+    for _, item in ipairs(loose()) do waste[#waste + 1] = item.slot end
+    unload(waste)
+    return resultCount
+  end
+
   function storage.collect(crop, completedJob)
     -- Сбор одной операции завершается до следующего удара по культуре.
     os.sleep(config.pickupDelay)
@@ -1244,25 +1346,33 @@ return function(machine, config, isHoe)
       print("Сбор не поместился в инвентарь, пакет отправлен в МЭ")
       crop = nil
     end
-    local seedSlots, waste = {}, {}
+    local seedSlots = {}
     for _, item in ipairs(loose()) do
-      local dest = crop and item.name == config.seed and seedSlots or waste
-      dest[#dest + 1] = item.slot
+      if crop and item.name == config.seed and not rejected[item.slot] then
+        seedSlots[#seedSlots + 1] = item.slot
+      else
+        rejected[item.slot] = true
+      end
     end
     if #seedSlots > 1 then
       robot.select(seedSlots[1])
       for index = 2, #seedSlots do
         if not robot.compareTo(seedSlots[index], true) then
           print("Смешанный пакет из вакуумного сундука отправлен в МЭ")
-          for _, slot in ipairs(seedSlots) do waste[#waste + 1] = slot end
+          for _, slot in ipairs(seedSlots) do rejected[slot] = true end
           seedSlots = {}
           break
         end
       end
     end
-    unload(waste)
     if #seedSlots == 0 then return 0 end
-    return storeSeeds(seedSlots, crop, completedJob)
+    local batch = {id = crop.id, gr = crop.gr, ga = crop.ga, re = crop.re, job = completedJob, order = state.order + 1}
+    local count = 0
+    for _, slot in ipairs(seedSlots) do
+      pending[slot] = batch
+      count = count + robot.count(slot)
+    end
+    return count
   end
 
   return storage

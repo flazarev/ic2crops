@@ -6,6 +6,7 @@ return {
   cells = {"P", "C", "P", "C", "P", "C", "P", "C", "P"},
   route = {7, 8, 9, 6, 5, 4, 1, 2, 3},
   parents = {5, 1, 3, 7, 9},
+  children = {2, 4, 6, 8},
   neighbors = {[2] = {1, 3, 5}, [4] = {1, 5, 7}, [6] = {3, 5, 9}, [8] = {5, 7, 9}},
   center = 5,
   pickupDelay = 1,

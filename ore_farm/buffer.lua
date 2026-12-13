@@ -4,6 +4,7 @@ local statePath = "/home/ore_farm/breeding.state"
 return function(machine, config, isHoe)
   local robot, inv, sides = machine.robot, machine.inventory, machine.sides
   local storage = {}
+  local pending, rejected = {}, {}
   local state = {packets = {}, order = 0}
   local input = io.open(statePath, "r")
   if input then
@@ -58,7 +59,8 @@ return function(machine, config, isHoe)
     local slots = {}
     for slot = 1, robot.inventorySize() do
       local stack = inv.getStackInInternalSlot(slot)
-      if stack and stack.name ~= config.sticks and stack.name ~= config.trowel and not isHoe(stack) then
+      if stack and not pending[slot] and stack.name ~= config.sticks
+        and stack.name ~= config.trowel and not isHoe(stack) then
         slots[#slots + 1] = {slot = slot, name = stack.name}
       end
     end
@@ -67,7 +69,10 @@ return function(machine, config, isHoe)
 
   local function vacant()
     for slot = 1, robot.inventorySize() do
-      if robot.count(slot) == 0 then return slot end
+      if robot.count(slot) == 0 then
+        pending[slot], rejected[slot] = nil, nil
+        return slot
+      end
     end
   end
 
@@ -139,13 +144,13 @@ return function(machine, config, isHoe)
     end
   end
 
-  function storage.reserveHarvest()
+  function storage.harvestSpace()
     storage.compact()
     local free = 0
     for slot = 1, robot.inventorySize() do
       if robot.count(slot) == 0 then free = free + 1 end
     end
-    assert(free >= 2, "Для снятия растения нужны два свободных слота робота")
+    return free >= 2
   end
 
   function storage.check()
@@ -176,7 +181,10 @@ return function(machine, config, isHoe)
   local function unload(slots)
     if #slots == 0 then return end
     atWaste(function(side, size)
-      for _, slot in ipairs(slots) do deposit(side, size, slot) end
+      for _, slot in ipairs(slots) do
+        deposit(side, size, slot)
+        rejected[slot] = nil
+      end
     end)
   end
 
@@ -223,7 +231,6 @@ return function(machine, config, isHoe)
       end
       if pass == 1 then os.sleep(0.35) end
     end
-    machine.home()
     return complete
   end
 
@@ -260,6 +267,44 @@ return function(machine, config, isHoe)
     if robot.count(itemSlot) > 0 then storeSeeds({itemSlot}, packet, nil) end
   end
 
+  function storage.pendingSeeds()
+    return pending
+  end
+
+  function storage.usedSeed(slot)
+    if robot.count(slot) == 0 then pending[slot] = nil end
+  end
+
+  function storage.quarantine(slot)
+    pending[slot], rejected[slot] = nil, true
+  end
+
+  function storage.flush()
+    local batches, byBatch = {}, {}
+    for slot, batch in pairs(pending) do
+      if robot.count(slot) > 0 then
+        local slots = byBatch[batch]
+        if not slots then
+          slots = {}
+          byBatch[batch] = slots
+          batches[#batches + 1] = batch
+        end
+        slots[#slots + 1] = slot
+      end
+    end
+    local resultCount = 0
+    for _, batch in ipairs(batches) do
+      local slots = byBatch[batch]
+      local count = storeSeeds(slots, batch, batch.job)
+      for _, slot in ipairs(slots) do pending[slot] = nil end
+      if batch.job then resultCount = resultCount + count end
+    end
+    local waste = {}
+    for _, item in ipairs(loose()) do waste[#waste + 1] = item.slot end
+    unload(waste)
+    return resultCount
+  end
+
   function storage.collect(crop, completedJob)
     -- Сбор одной операции завершается до следующего удара по культуре.
     os.sleep(config.pickupDelay)
@@ -267,25 +312,33 @@ return function(machine, config, isHoe)
       print("Сбор не поместился в инвентарь, пакет отправлен в МЭ")
       crop = nil
     end
-    local seedSlots, waste = {}, {}
+    local seedSlots = {}
     for _, item in ipairs(loose()) do
-      local dest = crop and item.name == config.seed and seedSlots or waste
-      dest[#dest + 1] = item.slot
+      if crop and item.name == config.seed and not rejected[item.slot] then
+        seedSlots[#seedSlots + 1] = item.slot
+      else
+        rejected[item.slot] = true
+      end
     end
     if #seedSlots > 1 then
       robot.select(seedSlots[1])
       for index = 2, #seedSlots do
         if not robot.compareTo(seedSlots[index], true) then
           print("Смешанный пакет из вакуумного сундука отправлен в МЭ")
-          for _, slot in ipairs(seedSlots) do waste[#waste + 1] = slot end
+          for _, slot in ipairs(seedSlots) do rejected[slot] = true end
           seedSlots = {}
           break
         end
       end
     end
-    unload(waste)
     if #seedSlots == 0 then return 0 end
-    return storeSeeds(seedSlots, crop, completedJob)
+    local batch = {id = crop.id, gr = crop.gr, ga = crop.ga, re = crop.re, job = completedJob, order = state.order + 1}
+    local count = 0
+    for _, slot in ipairs(seedSlots) do
+      pending[slot] = batch
+      count = count + robot.count(slot)
+    end
+    return count
   end
 
   return storage
