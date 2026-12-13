@@ -393,17 +393,29 @@ local function plant(cell, previous, slot, packet, held)
   local suitableParent = protectedCrop(previous)
   if suitableParent and previous.size < harvestStage(previous.id) then return false end
   rechargeIfLow()
+  local changed = false
   if previous.id ~= "" then
     if cut(cell, previous, suitableParent) == nil then return false end
+    changed = true
   end
-  if held and storage.pendingSeeds()[slot] ~= packet then return false end
+  if held and storage.pendingSeeds()[slot] ~= packet then
+    -- Сбор старого родителя мог выгрузить рабочий пакет в сундук, освобождая инвентарь.
+    local original = packet
+    slot, packet, held = choose(function(seed) return same(seed, original) end)
+    if not slot then
+      print(("Клетка %d: не удалось найти рабочий пакет после выгрузки"):format(cell))
+      return false, changed
+    end
+  end
   local itemSlot = held and slot or storage.take(slot, packet)
   machine.go(cell)
   for _ = 1, 3 do
     local current = scan(cell)
     if machine.block(down) ~= config.sticks then
       if not repair(cell) then break end
-    elseif not current or (current.id ~= "" and current.id ~= "weed") then
+    elseif not current then
+      -- Новый адрес tecrop может появиться с задержкой после восстановления жёрдочки.
+    elseif current.id ~= "" and current.id ~= "weed" then
       break
     elseif current.id == "weed" then
       if not clearWeed(cell) then break end
@@ -412,21 +424,26 @@ local function plant(cell, previous, slot, packet, held)
       use(itemSlot)
       if robot.count(itemSlot) == before - 1 then
         current = scan(cell)
+        for _ = 1, 2 do
+          if current then break end
+          os.sleep(0.35)
+          current = scan(cell)
+        end
         if not current or not same(current, packet) then
           if held then storage.quarantine(itemSlot) else storage.discardPacket(packet) end
           print(("Клетка %d: посаженное семя не подтверждено, остаток пакета отправлен в МЭ"):format(cell))
-          return false
+          return false, true
         end
         if held then storage.usedSeed(itemSlot) end
         record(cell, current, "посадка")
-        return true
+        return true, true
       end
     end
     os.sleep(0.35)
   end
   if not held then storage.returnSeed(itemSlot, packet) end
   print(("Клетка %d: посадка отложена"):format(cell))
-  return false
+  return false, changed
 end
 
 if not state.target then
@@ -475,6 +492,25 @@ local function startCulture(beds)
   if not waiting then
     print("Ждём подходящее семя: " .. id)
     waiting = true
+  end
+end
+
+local function replaceCorner(beds)
+  -- Сначала заполняем пустые места и пересаживаем стартовых родителей.
+  for _, sameSpecies in ipairs({false, true}) do
+    for _, cell in ipairs(config.parents) do
+      local parent = beds[cell]
+      if cell ~= config.center and (parent.id == state.target.id) == sameSpecies
+        and (not protectedCrop(parent) or parent.size >= harvestStage(parent.id)) then
+        local slot, packet, held = choose(function(seed)
+          return seed.id == state.target.id and (not sameSpecies or improves(seed, parent))
+        end)
+        if slot then
+          local planted, changed = plant(cell, parent, slot, packet, held)
+          if planted or changed then return end
+        end
+      end
+    end
   end
 end
 
@@ -550,17 +586,7 @@ local function pass()
   if not beds then return end
   if not state.started then startCulture(beds) end
   if state.started then
-    -- За один проход меняем максимум одного родителя, чтобы сохранять соседей для скрещивания.
-    for _, cell in ipairs(config.parents) do
-      if cell ~= config.center then
-        local crop = beds[cell]
-        local slot, packet, held = choose(function(seed)
-          return seed.id == state.target.id
-            and (crop.id ~= seed.id or improves(seed, crop))
-        end)
-        if slot and plant(cell, crop, slot, packet, held) then break end
-      end
-    end
+    replaceCorner(beds)
   end
 end
 
