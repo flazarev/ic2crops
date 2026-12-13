@@ -1,0 +1,1466 @@
+local files = {
+  ["config.lua"] = [=[
+return {
+  port = 19733,
+  protocol = "ic2-ore-farm-v3",
+  approvalLifetime = 90,
+  mapFile = "/home/ore_farm/beds.map",
+  cells = {"P", "C", "P", "C", "P", "C", "P", "C", "P"},
+  route = {7, 8, 9, 6, 5, 4, 1, 2, 3},
+  parents = {5, 1, 3, 7, 9},
+  neighbors = {[2] = {1, 3, 5}, [4] = {1, 5, 7}, [6] = {3, 5, 9}, [8] = {5, 7, 9}},
+  center = 5,
+  pickupDelay = 1,
+  sticks = "IC2:blockCrop",
+  seed = "IC2:itemCropSeed",
+  starter = "stickreed",
+  trowel = "IC2:itemWeedingTrowel",
+  targets = {
+    ferru = {stage = 4, blocks = {"minecraft:iron_ore", "minecraft:iron_block"}},
+    aurelia = {stage = 5, blocks = {"minecraft:gold_ore", "minecraft:gold_block"}},
+    cyprium = {stage = 4, blocks = {"IC2:blockOreCopper"}},
+    stagnium = {stage = 4, blocks = {"IC2:blockOreTin"}},
+    plumbiscus = {stage = 4, blocks = {"IC2:blockOreLead"}},
+    redwheat = {stage = 7},
+    shining = {stage = 5},
+    reed = {stage = 3}, stickreed = {stage = 4}, wheat = {stage = 7},
+    pumpkin = {stage = 4}, melon = {stage = 4}, carrots = {stage = 3}, potato = {stage = 4},
+    dandelion = {stage = 4}, rose = {stage = 4}, blackthorn = {stage = 4},
+    tulip = {stage = 4}, cyazint = {stage = 4},
+    netherwart = {stage = 3}, terrawart = {stage = 3}, venomilia = {stage = 6},
+    brownmushroom = {stage = 3}, redmushroom = {stage = 3},
+    cocoa = {stage = 4}, coffee = {stage = 5}, hops = {stage = 7}, eatingplant = {stage = 4},
+  },
+}
+]=],
+  ["common.lua"] = [=[
+local component = require("component")
+local computer = require("computer")
+local event = require("event")
+local config = dofile("/home/ore_farm/config.lua")
+local farm = {config = config}
+
+function farm.cropName(id)
+  local name = id:lower():gsub("^ic2:", "")
+  return name == "stickyreed" and "stickreed" or name
+end
+
+function farm.isHoe(item)
+  return item and item.name and item.name:match("^minecraft:%a+_hoe$") ~= nil
+end
+
+function farm.goodGenes(gr, ga, re)
+  return gr >= 29 and ga >= 29 and re <= 2
+end
+
+function farm.position(cell)
+  return math.floor((cell - 1) / 3) + 1, (cell - 1) % 3 + 1
+end
+
+function farm.client(host)
+  local modem = component.modem
+  modem.open(config.port)
+  local session = tostring(computer.uptime()) .. ":" .. tostring(math.random(1, 1000000000))
+  if not host or host == "" then
+    local addresses, seen = {}, {}
+    for attempt = 1, 3 do
+      local token = session .. ":discover:" .. attempt
+      assert(modem.broadcast(config.port, config.protocol, token, 0, "discover"))
+      local deadline = computer.uptime() + 2
+      while computer.uptime() < deadline do
+        local signal, dst, src, port, _, tag, reply, index, state =
+          event.pull(math.max(0, deadline - computer.uptime()))
+        if signal == "interrupted" then error("Остановлено", 0) end
+        if signal == "modem_message" and dst == modem.address and port == config.port
+          and tag == config.protocol and reply == token and index == 0 and state == "ready" and not seen[src] then
+          addresses[#addresses + 1], seen[src] = src, true
+        end
+      end
+      if #addresses > 0 then break end
+    end
+    assert(#addresses > 0, "ПК не найден. Запусти sensor.lua serve и проверь модемы")
+    table.sort(addresses)
+    if #addresses == 1 then
+      host = addresses[1]
+    else
+      for i, address in ipairs(addresses) do print(i, address) end
+      io.write("Номер ПК с адаптерами: ")
+      local number = tonumber(io.read("*l"))
+      host = assert(number and addresses[number], "Не выбран ПК с адаптерами")
+    end
+    print("ПК с адаптерами: " .. host)
+  end
+  local sequence = 0
+  return function(cell, action, crop)
+    for _ = 1, 3 do
+      sequence = sequence + 1
+      local token = session .. ":" .. sequence
+      if crop then
+        assert(modem.send(host, config.port, config.protocol, token, cell,
+          action, crop.id, crop.gr, crop.ga, crop.re, crop.size))
+      else
+        assert(modem.send(host, config.port, config.protocol, token, cell, action or "read"))
+      end
+      local deadline = computer.uptime() + 3
+      while computer.uptime() < deadline do
+        local signal, dst, src, port, _, tag, reply, index, state, id, gr, ga, re, size, approved, weedEx =
+          event.pull(math.max(0, deadline - computer.uptime()))
+        if signal == "interrupted" then error("Остановлено", 0) end
+        if signal == "modem_message" and dst == modem.address and src == host
+          and port == config.port and tag == config.protocol and reply == token and index == cell then
+          if state ~= "ok" then return nil, state end
+          if type(id) == "string" and type(gr) == "number" and type(ga) == "number"
+            and type(re) == "number" and type(size) == "number" then
+            return {id = farm.cropName(id), gr = gr, ga = ga, re = re, size = size,
+              approved = approved == true, weedEx = weedEx}
+          end
+          return nil, "неполный ответ датчика"
+        end
+      end
+    end
+    return nil, "нет ответа от ПК"
+  end
+end
+
+function farm.robot()
+  local robot = require("robot")
+  local sides = require("sides")
+  local geolyzer = component.geolyzer
+  local inventory = component.inventory_controller
+  local row, col, facing = 4, 2, 0
+  local machine = {robot = robot, sides = sides, inventory = inventory}
+
+  -- Как в stickyreed.lua: с парковки направление 0 смотрит на клетку 8.
+  local function face(direction)
+    local turns = (direction - facing) % 4
+    if turns == 3 then
+      assert(robot.turnLeft())
+      facing = (facing + 3) % 4
+    else
+      for _ = 1, turns do
+        assert(robot.turnRight())
+        facing = (facing + 1) % 4
+      end
+    end
+  end
+
+  local function move()
+    local ok, reason = robot.forward()
+    assert(ok, ("Остановился на ряду %d, колонке %d, направление %d: %s")
+      :format(row, col, facing, tostring(reason)))
+  end
+
+  local function go(targetRow, targetCol)
+    if row ~= targetRow then
+      local step = row < targetRow and 1 or -1
+      face(step == 1 and 2 or 0)
+      while row ~= targetRow do
+        move()
+        row = row + step
+      end
+    end
+    if col ~= targetCol then
+      local step = col < targetCol and 1 or -1
+      face(step == 1 and 1 or 3)
+      while col ~= targetCol do
+        move()
+        col = col + step
+      end
+    end
+  end
+
+  function machine.go(cell)
+    go(farm.position(cell))
+  end
+
+  function machine.home()
+    go(row, 2)
+    go(4, 2)
+    face(0)
+  end
+
+  function machine.toCharger(distance)
+    machine.home()
+    go(4, 2 - distance)
+  end
+
+  function machine.atParkingSide(direction, action)
+    face(direction)
+    local ok, result = pcall(action, sides.front)
+    face(0)
+    if not ok then error(result, 0) end
+    return result
+  end
+
+  function machine.block(side)
+    local block, reason = geolyzer.analyze(side)
+    assert(block and type(block.name) == "string", reason or "Геолайзер не вернул ID блока")
+    return block.name
+  end
+
+  function machine.selectItem(name, minimum)
+    for slot = 1, robot.inventorySize() do
+      local stack = inventory.getStackInInternalSlot(slot)
+      if stack and stack.name == name and stack.size >= (minimum or 1) then
+        robot.select(slot)
+        return slot
+      end
+    end
+  end
+
+  return machine
+end
+
+return farm
+]=],
+  ["sensor.lua"] = [=[
+local component = require("component")
+local computer = require("computer")
+local event = require("event")
+local farm = dofile("/home/ore_farm/common.lua")
+local config = farm.config
+local mode, sideArg, redstoneArg = ...
+mode = mode or "serve"
+local route, cells = config.route, config.cells
+local mapFile = config.mapFile
+
+local function connected()
+  local addresses = {}
+  for address in component.list("tecrop", true) do addresses[address] = true end
+  return addresses
+end
+
+local function save(addresses)
+  -- Последняя полная строка переживает прерванную запись следующей привязки.
+  local file = assert(io.open(mapFile, "a"))
+  local entries = {}
+  for _, cell in ipairs(route) do
+    entries[#entries + 1] = cell .. "=" .. addresses[cell]
+  end
+  assert(file:write("\n", table.concat(entries, " "), " .\n"))
+  assert(file:flush())
+  file:close()
+end
+
+local function loadMap()
+  local file = io.open(mapFile, "r")
+  if not file then return end
+  local last
+  for line in file:lines() do
+    local record = line:match("^(.*) %.$")
+    if record then
+      local addresses, used, count, valid = {}, {}, 0, true
+      for entry in record:gmatch("%S+") do
+        local cell, address = entry:match("^(%d+)=([%x%-]+)$")
+        cell = tonumber(cell)
+        if not cells[cell] or addresses[cell] or used[address] then
+          valid = false
+          break
+        end
+        addresses[cell], used[address], count = address, true, count + 1
+      end
+      if valid and count == #route then last = addresses end
+    end
+  end
+  file:close()
+  return last
+end
+
+if mode == "bind" then
+  local live, addresses, used = connected(), {}, {}
+  local count = 0
+  for _ in pairs(live) do count = count + 1 end
+  assert(count == #route, ("В сети %d tecrop, по схеме нужно %d"):format(count, #route))
+  for cell = 1, #cells do
+    if cell ~= config.center then
+      local row, col = farm.position(cell)
+      if cell == 4 then print("Вынь МФУ из общего адаптера и считай адрес tecrop клетки 4.") end
+      while not addresses[cell] do
+        io.write(("Клетка %d (ряд %d, колонка %d), адрес tecrop: "):format(cell, row, col))
+        local input = io.read("*l")
+        if not input then return end
+        local prefix = input:match("^%s*([%x%-]+)%s*$")
+        if prefix then
+          for address in pairs(live) do
+            if address:sub(1, #prefix) == prefix:lower() then
+              if addresses[cell] then
+                addresses[cell] = nil
+                break
+              end
+              addresses[cell] = address
+            end
+          end
+        end
+        if not addresses[cell] or used[addresses[cell]] then
+          addresses[cell] = nil
+          print("Нужен уникальный адрес компонента для этой клетки")
+        else
+          used[addresses[cell]] = true
+        end
+      end
+      if cell == 4 then print("Верни МФУ на место. Клетка 5 получит оставшийся адрес.") end
+    end
+  end
+  local current = connected()
+  for address in pairs(live) do assert(current[address], "Сеть изменилась во время привязки") end
+  for address in pairs(current) do assert(live[address], "Сеть изменилась во время привязки") end
+  for address in pairs(current) do
+    if not used[address] then addresses[config.center] = address end
+  end
+  save(addresses)
+  print("Клетки привязаны")
+  return
+end
+
+if mode == "import" then
+  local file = assert(io.open("/home/.stickyreed-beds", "r"), "Нет привязки от stickyreed.lua")
+  local last, live = nil, connected()
+  for line in file:lines() do
+    local found, seen = {}, {}
+    local record = line:match("^(.*) %.$")
+    if record then
+      for address in record:gmatch("%S+") do
+        if not live[address] or seen[address] then break end
+        found[#found + 1], seen[address] = address, true
+      end
+      if #found == #cells and table.concat(found, " ") == record then last = found end
+    end
+  end
+  file:close()
+  assert(last, "Адреса старой привязки изменились. Запусти sensor.lua bind")
+  save(last)
+  print("Импортирована привязка всех клеток из stickyreed.lua")
+  return
+end
+
+assert(mode == "list" or mode == "serve" or mode == "feed",
+  "Режимы: bind, import, list, serve [СТОРОНА [АДРЕС_REDSTONE]], feed [СТОРОНА [АДРЕС_REDSTONE]]")
+local addresses = mode ~= "feed" and assert(loadMap(), "Сначала запусти sensor.lua bind") or nil
+
+local function repairAddress(live)
+  local assigned, missing = {}, nil
+  for cell, address in pairs(addresses) do
+    assigned[address] = true
+    if not live[address] then
+      if missing then return end
+      missing = cell
+    end
+  end
+  if not missing then return end
+  local replacement
+  for address in pairs(live) do
+    if not assigned[address] then
+      if replacement then return end
+      replacement = address
+    end
+  end
+  if replacement then
+    addresses[missing] = replacement
+    save(addresses)
+    print(("Клетка %d получила адрес %s"):format(missing, replacement))
+  end
+end
+
+local function sample(address)
+  local ok, id, gr, ga, re, size, weedEx = pcall(function()
+    local crop = component.proxy(address)
+    local exOk, ex = pcall(function() return crop.getWeedExStorage() end)
+    return crop.getID(), crop.getGrowth(), crop.getGain(), crop.getResistance(), crop.getSize(), exOk and ex or nil
+  end)
+  if not ok then return "unreadable" end
+  if id == nil and size == 0 then id = "" end
+  if type(id) ~= "string" or type(gr) ~= "number" or type(ga) ~= "number"
+    or type(re) ~= "number" or type(size) ~= "number" then return "unreadable" end
+  return "ok", id, gr, ga, re, size, weedEx
+end
+
+local function read(cell)
+  local okType, kind = pcall(component.type, addresses[cell])
+  if not okType or kind ~= "tecrop" then
+    local live = connected()
+    repairAddress(live)
+    if not live[addresses[cell]] then return "missing" end
+  end
+  return sample(addresses[cell])
+end
+
+if mode == "list" then
+  for cell = 1, #cells do
+    if cells[cell] then print(cell, addresses[cell], read(cell)) end
+  end
+  return
+end
+
+local modem, redstone, redstoneSide
+if mode == "serve" then
+  modem = component.modem
+  modem.open(config.port)
+  print("Адрес модема для роботов: " .. modem.address)
+end
+if mode == "feed" and not sideArg then sideArg = "back" end
+if sideArg then
+  redstoneSide = require("sides")[sideArg:lower()]
+  assert(type(redstoneSide) == "number", "Укажи сторону выхода Weed-EX, например back")
+  local address
+  if redstoneArg then
+    address = assert(component.get(redstoneArg, "redstone"))
+  else
+    local outputs = component.list("redstone", true)
+    address = assert(outputs(), "Для подачи Weed-EX нужен redstone")
+    assert(not outputs(), "Укажи адрес нужного компонента redstone")
+  end
+  redstone = component.proxy(address)
+  redstone.setOutput(redstoneSide, 0)
+end
+
+local output = 0
+local function weedEx()
+  local needed = false
+  for address in pairs(connected()) do
+    local ok, id, gr = pcall(function()
+      local crop = component.proxy(address)
+      return crop.getID(), crop.getGrowth()
+    end)
+    if ok and type(id) == "string" and id ~= "" and farm.cropName(id) ~= "weed"
+      and type(gr) == "number" and gr >= 21 then
+      needed = true
+      break
+    end
+  end
+  local target = needed and 15 or 0
+  if target ~= output then
+    redstone.setOutput(redstoneSide, target)
+    output = target
+    print(needed and "Подача Weed-EX включена" or "Подача Weed-EX выключена")
+  end
+end
+
+local approvals = {}
+local function serve()
+ local nextDose = 0
+ while true do
+  local timeout
+  if redstone then
+    if computer.uptime() >= nextDose then
+      weedEx()
+      nextDose = computer.uptime() + 1
+    end
+    timeout = math.max(0.1, nextDose - computer.uptime())
+  end
+  local signal, dst, src, port, _, tag, token, cell, action, expectedId, expectedGr, expectedGa,
+    expectedRe, expectedSize = event.pull(timeout)
+  if signal == "interrupted" then return end
+  if modem and signal == "modem_message" and dst == modem.address and port == config.port
+    and tag == config.protocol and type(token) == "string" and #token <= 80 then
+   if action == "discover" and cell == 0 then
+    modem.send(src, port, config.protocol, token, cell, "ready")
+   elseif type(cell) == "number" and cells[cell] then
+    local status, id, gr, ga, re, size, ex = read(cell)
+    local name = status == "ok" and farm.cropName(id)
+    local approved = approvals[cell]
+    local now = computer.uptime()
+    if approved and (status ~= "ok" or approved.address ~= addresses[cell]
+      or approved.id ~= name or approved.gr ~= gr or approved.ga ~= ga or approved.re ~= re
+      or size < approved.size or now >= approved.expires) then
+      approved, approvals[cell] = nil, nil
+    end
+    if action == "revoke" then
+      approved, approvals[cell] = nil, nil
+    elseif action == "approve" then
+      local target = name and config.targets[name]
+      if target and target.blocks and name == expectedId and gr == expectedGr
+        and ga == expectedGa and re == expectedRe and type(expectedSize) == "number"
+        and expectedSize >= 1 and size >= expectedSize and farm.goodGenes(gr, ga, re) then
+        approved = {address = addresses[cell], id = name, gr = gr, ga = ga, re = re, size = size,
+          expires = now + config.approvalLifetime}
+        approvals[cell] = approved
+      end
+    end
+    if approved then approved.size = size end
+    modem.send(src, port, config.protocol, token, cell, status, id, gr, ga, re, size, approved ~= nil, ex)
+   end
+  end
+ end
+end
+
+local ok, failure = pcall(serve)
+if redstone then redstone.setOutput(redstoneSide, 0) end
+if not ok then error(failure, 0) end
+]=],
+  ["upper.lua"] = [=[
+local farm = dofile("/home/ore_farm/common.lua")
+local config = farm.config
+local mode, host, stageArg = ...
+mode = mode or "select"
+assert(mode == "select" or mode == "check" or mode == "observe" or mode == "once" or mode == "run",
+  "Режимы: select | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
+
+local machine = farm.robot()
+local robot, sides, inventory = machine.robot, machine.sides, machine.inventory
+local down = sides.down
+local air, farmland, tallGrass = "minecraft:air", "minecraft:farmland", "minecraft:tallgrass"
+
+local function strong(crop)
+  return farm.goodGenes(crop.gr, crop.ga, crop.re)
+end
+
+local function better(a, b)
+  if not b then return true end
+  local aScore, bScore = a.gr + a.ga - a.re, b.gr + b.ga - b.re
+  if aScore ~= bScore then return aScore > bScore end
+  local aFloor, bFloor = math.min(a.gr, a.ga, 31 - a.re), math.min(b.gr, b.ga, 31 - b.re)
+  if aFloor ~= bFloor then return aFloor > bFloor end
+  if a.re ~= b.re then return a.re < b.re end
+  return a.order < b.order
+end
+
+local storage, state
+if mode ~= "observe" and mode ~= "check" then
+  storage = dofile("/home/ore_farm/buffer.lua")(machine, config, farm.isHoe)
+  state = storage.state
+  if state.queue then
+    state.target = state.queue[1]
+    state.started = state.target and state.active == state.target.id and state.started or false
+    state.queue, state.active = nil, nil
+  end
+  state.nextJob = state.nextJob or 0
+  storage.check()
+end
+
+if mode == "select" then
+  local entries, available = {}, {}
+  for _, packet in pairs(state.packets) do
+    if not packet.result and strong(packet) and better(packet, available[packet.id]) then
+      available[packet.id] = packet
+    end
+  end
+  for id in pairs(config.targets) do
+    if id ~= config.starter then entries[#entries + 1] = id end
+  end
+  table.sort(entries)
+  for i, id in ipairs(entries) do
+    local crop = available[id]
+    if crop then
+      print(("%d. %s (лучший сейчас GR=%d GA=%d RE=%d)"):format(i, id, crop.gr, crop.ga, crop.re))
+    else
+      print(("%d. %s (ждём подходящее семя)"):format(i, id))
+    end
+  end
+  if state.target then print("Текущая культура: " .. state.target.id) end
+  io.write("Имя или номер одной культуры. Пустая строка сохраняет текущий выбор: ")
+  local input = io.read("*l")
+  if not input or not input:find("%S") then return end
+  local name = input:match("^%s*(%S+)%s*$")
+  assert(name, "Укажи одну культуру из списка")
+  local id = name:match("^%d+$") and entries[tonumber(name)] or farm.cropName(name)
+  assert(id and config.targets[id] and id ~= config.starter, "Укажи имя или номер из списка")
+  if not state.target or state.target.id ~= id then
+    state.nextJob = state.nextJob + 1
+    state.target, state.started = {id = id, job = state.nextJob}, false
+  end
+  storage.save()
+  print("Выбрано: " .. id)
+  return
+end
+
+local scan = farm.client(host)
+if mode == "observe" or mode == "check" then
+  for _, cell in ipairs(config.route) do
+    if mode == "observe" then machine.go(cell) end
+    local crop, reason = scan(cell)
+    local block = mode == "observe" and machine.block(down)
+    if crop then print(cell, block or "", crop.id, crop.size, crop.gr, crop.ga, crop.re, crop.weedEx or "?")
+    else print(cell, tostring(reason)) end
+  end
+  if mode == "observe" then machine.home() end
+  return
+end
+
+local function description(crop)
+  return ("%s стадия=%d GR=%d GA=%d RE=%d")
+    :format(crop.id == "" and "пусто" or crop.id, crop.size, crop.gr, crop.ga, crop.re)
+end
+
+local function same(a, b)
+  return a.id == b.id and a.gr == b.gr and a.ga == b.ga and a.re == b.re
+end
+
+local function perfect(crop)
+  return crop.gr == 31 and crop.ga == 31 and crop.re == 0
+end
+
+local function improves(seed, plant)
+  return seed.gr >= plant.gr and seed.ga >= plant.ga and seed.re <= plant.re and not same(seed, plant)
+end
+
+local function equipSlot(slot)
+  robot.select(slot)
+  assert(inventory.equip(), "Не удалось сменить инструмент")
+end
+
+local function use(slot)
+  equipSlot(slot)
+  local ok, used, reason = pcall(robot.useDown, down, false)
+  equipSlot(slot)
+  if not ok then error(used, 0) end
+  return used, reason
+end
+
+local function sticks(minimum, cell)
+  local slot = machine.selectItem(config.sticks, minimum)
+  if slot then return slot end
+  storage.compact()
+  slot = machine.selectItem(config.sticks, minimum)
+  if slot then return slot end
+  storage.refillSticks()
+  if cell then machine.go(cell) end
+  return assert(machine.selectItem(config.sticks, minimum), "Пополните запас жёрдочек в МЭ-интерфейсе")
+end
+
+local function findHoe()
+  for slot = 1, robot.inventorySize() do
+    if farm.isHoe(inventory.getStackInInternalSlot(slot)) then return slot end
+  end
+end
+
+local function recoverEquippedTool()
+  for slot = 1, robot.inventorySize() do
+    if robot.count(slot) == 0 then
+      robot.select(slot)
+      if not inventory.equip() then return end
+      local item = inventory.getStackInInternalSlot(slot)
+      if item and item.name ~= config.trowel and not farm.isHoe(item) then equipSlot(slot) end
+      return
+    end
+  end
+end
+
+local pendingRepair, pendingSecond = {}, {}
+local function restore(cell, stickSlot)
+  local block = machine.block(down)
+  local rebuilt = block ~= config.sticks
+  if block == tallGrass then
+    robot.swingDown(down)
+    block = machine.block(down)
+  end
+  if block == air or block == farmland then
+    robot.select(stickSlot)
+    robot.placeDown(down)
+    if machine.block(down) == air then
+      local hoe = findHoe()
+      if not hoe then return nil, "нужна обычная мотыга во внутреннем инвентаре" end
+      -- При пустой клетке удар мотыгой достаёт до земли под жёрдочкой.
+      use(hoe)
+      robot.select(stickSlot)
+      robot.placeDown(down)
+    end
+  end
+  if machine.block(down) ~= config.sticks then
+    return nil, "не удалось восстановить пашню или поставить первую жёрдочку"
+  end
+  if config.cells[cell] == "C" then
+    if rebuilt then pendingSecond[cell] = true end
+    local crop, reason
+    for attempt = 1, 4 do
+      crop, reason = scan(cell)
+      if crop or reason ~= "missing" or attempt == 4 then break end
+      os.sleep(0.5)
+    end
+    if not crop then return nil, tostring(reason) end
+    if crop.id == "" then
+      -- На уже двойной пустой жёрдочке IC2 не расходует ещё одну.
+      local count = robot.count(stickSlot)
+      local _, failure = use(stickSlot)
+      if pendingSecond[cell] and robot.count(stickSlot) == count then
+        return nil, "вторая жёрдочка не поставлена: " .. tostring(failure)
+      end
+    end
+    pendingSecond[cell] = nil
+  end
+  return true
+end
+
+local function repair(cell, stickSlot)
+  local reason
+  for _ = 1, 3 do
+    local slot = stickSlot and robot.count(stickSlot) >= 2 and stickSlot or sticks(2, cell)
+    local ok
+    ok, reason = restore(cell, slot)
+    if ok then
+      pendingRepair[cell] = nil
+      return true
+    end
+    os.sleep(0.35)
+  end
+  if pendingRepair[cell] ~= reason then print(("Клетка %d: отложил восстановление (%s)"):format(cell, tostring(reason))) end
+  pendingRepair[cell] = reason
+  return false
+end
+
+local function record(cell, crop, action)
+  local line = ("%d %s %s"):format(cell, action, description(crop))
+  local file = assert(io.open("/home/ore_farm/harvest.log", "a"))
+  assert(file:write(line, "\n"))
+  assert(file:flush())
+  file:close()
+  print(line)
+end
+
+local function cut(cell, expected, keep, result)
+  storage.collect()
+  storage.reserveHarvest()
+  local stickSlot = sticks(3, cell)
+  machine.go(cell)
+  local crop = scan(cell)
+  if machine.block(down) ~= config.sticks then
+    repair(cell, stickSlot)
+    return
+  end
+  if not crop or not same(crop, expected) or crop.size < expected.size or not scan(cell, "revoke") then return end
+  if crop.id == "weed" then
+    local trowel = assert(machine.selectItem(config.trowel), "Нужна садовая лопатка IC2")
+    if not use(trowel) then return end
+  else
+    local swung, hit = robot.swingDown(down)
+    if not swung or (hit and hit ~= "block") then return end
+  end
+  local restored = repair(cell, stickSlot)
+  local after = scan(cell)
+  local verified = restored and after and not same(after, crop)
+  local collected = storage.collect(verified and keep and crop or nil, verified and result or nil)
+  if crop.id ~= "weed" then
+    local action = (not verified or not keep) and "отбраковка" or result and "результат" or "буфер"
+    record(cell, crop, action .. " семян=" .. collected)
+  end
+  return collected
+end
+
+local function snapshot()
+  local beds = {}
+  for _, cell in ipairs(config.route) do
+    beds[cell] = scan(cell)
+  end
+  return beds
+end
+
+local warnedMissing
+local function maintainBeds()
+  local beds = snapshot()
+  local missing = 0
+  for _, cell in ipairs(config.route) do
+    if not beds[cell] then missing = missing + 1 end
+  end
+  if missing > 1 then
+    if not warnedMissing then print("Не видны несколько жёрдочек. Проверь адаптеры и привязку через sensor.lua list.") end
+    warnedMissing = true
+    return
+  end
+  warnedMissing = false
+  for _, cell in ipairs(config.route) do
+    if not beds[cell] or pendingRepair[cell] then
+      machine.go(cell)
+      local block = machine.block(down)
+      if (pendingRepair[cell] or block == air or block == tallGrass or block == farmland)
+        and repair(cell) then beds[cell] = scan(cell) end
+      if not beds[cell] or pendingRepair[cell] then return end
+    end
+  end
+  return beds
+end
+
+local function choose(accept)
+  local slot, packet
+  for index, candidate in pairs(state.packets) do
+    if not candidate.result and strong(candidate) and accept(candidate) and better(candidate, packet) then
+      slot, packet = index, candidate
+    end
+  end
+  return slot, packet
+end
+
+local function plant(cell, previous, slot, packet)
+  if previous.id ~= "" then
+    if cut(cell, previous, false) == nil then return false end
+  end
+  local itemSlot = storage.take(slot, packet)
+  machine.go(cell)
+  for _ = 1, 3 do
+    local current = scan(cell)
+    if machine.block(down) ~= config.sticks then
+      if not repair(cell) then break end
+    elseif not current or (current.id ~= "" and current.id ~= "weed") then
+      break
+    elseif current.id == "weed" then
+      local trowel = assert(machine.selectItem(config.trowel), "Нужна садовая лопатка IC2")
+      scan(cell, "revoke")
+      use(trowel)
+    else
+      local before = robot.count(itemSlot)
+      use(itemSlot)
+      if robot.count(itemSlot) == before - 1 then
+        current = scan(cell)
+        if not current or not same(current, packet) then
+          storage.discardPacket(packet)
+          print(("Клетка %d: посаженное семя не подтверждено, остаток пакета отправлен в МЭ"):format(cell))
+          return false
+        end
+        record(cell, current, "посадка")
+        machine.home()
+        return true
+      end
+    end
+    os.sleep(0.35)
+  end
+  storage.returnSeed(itemSlot, packet)
+  print(("Клетка %d: посадка отложена, семя возвращено в буфер"):format(cell))
+  return false
+end
+
+if not state.target then
+  print("Сначала выбери культуру через upper.lua select")
+  return
+end
+recoverEquippedTool()
+assert(machine.selectItem(config.trowel), "Положи лопатку IC2 во внутренний инвентарь или слот инструмента")
+storage.collect()
+sticks(3)
+
+local stage = stageArg and tonumber(stageArg)
+assert(not stageArg or (stage and stage % 1 == 0 and stage >= 2
+  and stage <= config.targets[state.target.id].stage), "Недопустимая стадия сбора для выбранной культуры")
+assert(not stage or not config.targets[state.target.id].blocks
+  or stage == config.targets[state.target.id].stage, "Культура с рудой должна дойти до полной зрелости")
+
+local function finishCulture()
+  local id = state.target.id
+  state.target, state.started = nil, false
+  storage.save()
+  print("Готово: " .. id .. " 31/31/0. Следующий вид можно выбрать через upper.lua select.")
+end
+
+local waiting
+local function startCulture(beds)
+  local id = state.target.id
+  local center = beds[config.center]
+  if center.id == id and center.size >= 1 and strong(center) then
+    if not state.started then
+      state.started = true
+      storage.save()
+      print("Подходящий росток уже в центре: " .. id)
+    end
+    return
+  end
+
+  local slot, first = choose(function(seed) return seed.id == id end)
+  if slot and plant(config.center, center, slot, first) then
+    if not state.started then print("Выбранная культура посажена в центре: " .. id) end
+    state.started = true
+    storage.save()
+    waiting = false
+    return true
+  end
+  if not waiting then
+    print("Ждём подходящее семя: " .. id)
+    waiting = true
+  end
+end
+
+local function needsParentSeed(beds, seed)
+  for _, cell in ipairs(config.parents) do
+    local parent = beds[cell]
+    if cell ~= config.center and (parent.id ~= seed.id or improves(seed, parent)) then return true end
+  end
+  return false
+end
+
+local warnedParents
+local function pass()
+  for _, packet in pairs(state.packets) do
+    if packet.result and packet.job == state.target.job then
+      finishCulture()
+      return
+    end
+  end
+  local beds = maintainBeds()
+  if not beds then return end
+  if startCulture(beds) then
+    beds = maintainBeds()
+    if not beds then return end
+  end
+
+  local ready
+  for _, neighbors in pairs(config.neighbors) do
+    local count = 0
+    for _, cell in ipairs(neighbors) do
+      local crop = beds[cell]
+      if crop.id ~= "" and crop.id ~= "weed" and crop.size >= 3 then count = count + 1 end
+    end
+    if count >= 2 then ready = true; break end
+  end
+  if not ready and not warnedParents then
+    print("Пока не видно пары подросших родителей. Продолжаю прополку и восстановление.")
+  end
+  warnedParents = not ready
+
+  for _, cell in ipairs(config.route) do
+    local crop = beds[cell]
+    local target = config.targets[crop.id]
+    if crop.id == state.target.id and strong(crop) and crop.size >= 1
+      and target and target.blocks and (config.cells[cell] == "P" or crop.size < (stage or target.stage)) then
+      scan(cell, "approve", crop)
+    end
+  end
+
+  for _, cell in ipairs(config.route) do
+    local crop = beds[cell]
+    if crop.id == "weed" then
+      cut(cell, crop, false)
+    elseif config.cells[cell] == "C" and crop.id == "" then
+      machine.go(cell)
+      local fresh = scan(cell)
+      if fresh and fresh.id == "" then repair(cell) end
+    elseif config.cells[cell] == "C" then
+      local active = state.target.id == crop.id
+      local reject = not active or not strong(crop)
+      local target = config.targets[crop.id]
+      if reject or (target and crop.size >= (stage or target.stage)) then
+        local result = active and state.started and perfect(crop) and state.target.job or nil
+        local keep = result or (not reject and (not state.started or needsParentSeed(beds, crop)))
+        local collected = cut(cell, crop, keep, result)
+        if result and collected and collected > 0 then
+          finishCulture()
+          return
+        end
+      end
+    end
+  end
+
+  if state.started then
+    beds = maintainBeds()
+    if not beds then return end
+    -- За один проход меняем максимум одного родителя, чтобы сохранять соседей для скрещивания.
+    for _, cell in ipairs(config.parents) do
+      if cell ~= config.center then
+        local crop = beds[cell]
+        local slot, packet = choose(function(seed)
+          return seed.id == state.target.id
+            and (crop.id ~= seed.id or improves(seed, crop))
+        end)
+        if slot and plant(cell, crop, slot, packet) then break end
+      end
+    end
+  end
+end
+
+repeat
+  pass()
+  machine.home()
+  if state.target and not machine.selectItem(config.sticks, 8) then storage.refillSticks() end
+  if mode == "run" and state.target then os.sleep(3) end
+until mode ~= "run" or not state.target
+]=],
+  ["buffer.lua"] = [=[
+local serialization = require("serialization")
+local statePath = "/home/ore_farm/breeding.state"
+
+return function(machine, config, isHoe)
+  local robot, inv, sides = machine.robot, machine.inventory, machine.sides
+  local storage = {}
+  local state = {packets = {}, order = 0}
+  local input = io.open(statePath, "r")
+  if input then
+    for line in input:lines() do
+      local serialized = line:match("^(.*) %.$")
+      if serialized then
+        local ok, saved = pcall(serialization.unserialize, serialized)
+        if ok and type(saved) == "table" and saved.packets and saved.order then state = saved end
+      end
+    end
+    input:close()
+  end
+  storage.state = state
+
+  function storage.save()
+    local file = assert(io.open(statePath, "a"))
+    assert(file:write("\n", serialization.serialize(state), " .\n"))
+    assert(file:flush())
+    file:close()
+  end
+
+  local function atChest(direction, name, action)
+    machine.home()
+    return machine.atParkingSide(direction, function(side)
+      local size = assert(inv.getInventorySize(side), name)
+      return action(side, size)
+    end)
+  end
+
+  local function atBuffer(action)
+    return atChest(2, "Нужен промежуточный сундук за верхней парковкой", action)
+  end
+
+  local function atWaste(action)
+    return atChest(1, "Нужен принимающий МЭ-интерфейс справа от верхней парковки", action)
+  end
+
+  local function deposit(side, size, itemSlot)
+    robot.select(itemSlot)
+    for attempt = 1, 3 do
+      for slot = 1, size do
+        if robot.count(itemSlot) == 0 then return end
+        inv.dropIntoSlot(side, slot)
+      end
+      if robot.count(itemSlot) == 0 then return end
+      if attempt < 3 then os.sleep(0.4) end
+    end
+    assert(robot.count(itemSlot) == 0, "МЭ-интерфейс справа не принимает предметы")
+  end
+
+  local function loose()
+    local slots = {}
+    for slot = 1, robot.inventorySize() do
+      local stack = inv.getStackInInternalSlot(slot)
+      if stack and stack.name ~= config.sticks and stack.name ~= config.trowel and not isHoe(stack) then
+        slots[#slots + 1] = {slot = slot, name = stack.name}
+      end
+    end
+    return slots
+  end
+
+  local function vacant()
+    for slot = 1, robot.inventorySize() do
+      if robot.count(slot) == 0 then return slot end
+    end
+  end
+
+  local function suck(side, source, count)
+    local slot = assert(vacant(), "Нужен свободный слот в роботе для сбора дропа")
+    robot.select(slot)
+    assert(inv.suckFromSlot(side, source, count), "Не удалось забрать предмет из слота " .. source)
+    assert(robot.count(slot) == count, "Предмет не попал в выбранный слот робота")
+    return slot
+  end
+
+  function storage.refillSticks()
+    return atWaste(function(side, size)
+      local targets, empty, full = {}, {}, 0
+      for slot = 1, robot.inventorySize() do
+        local item = inv.getStackInInternalSlot(slot)
+        if not item then
+          empty[#empty + 1] = slot
+        elseif item.name == config.sticks then
+          if item.size == 64 then full = full + 1
+          else targets[#targets + 1] = slot end
+        end
+      end
+      for index = 1, #empty - 3 do targets[#targets + 1] = empty[index] end
+      local loaded = 0
+      for index = 1, math.min(3 - full, #targets) do
+        local target = targets[index]
+        robot.select(target)
+        for attempt = 1, 3 do
+          for source = 1, size do
+            local count = robot.count(target)
+            if count == 64 then break end
+            local item = inv.getStackInSlot(side, source)
+            if item and item.name == config.sticks and inv.suckFromSlot(side, source, 64 - count) then
+              local received = inv.getStackInInternalSlot(target)
+              assert(received and received.name == config.sticks and received.size > count,
+                "МЭ-интерфейс выдал предмет не в выбранный слот жёрдочек")
+              loaded = loaded + received.size - count
+            end
+          end
+          if robot.count(target) == 64 then break end
+          if attempt < 3 then os.sleep(0.4) end
+        end
+        if robot.count(target) < 64 then break end
+      end
+      if loaded > 0 then print(("Жёрдочки из МЭ: +%d"):format(loaded)) end
+      return loaded
+    end)
+  end
+
+  function storage.compact()
+    local partial = {}
+    for slot = 1, robot.inventorySize() do
+      local item = inv.getStackInInternalSlot(slot)
+      if item and item.name ~= config.seed and item.size + robot.space(slot) > 1 then
+        local candidates = partial[item.name] or {}
+        robot.select(slot)
+        for _, destination in ipairs(candidates) do
+          if robot.count(slot) == 0 then break end
+          if robot.space(destination) > 0 and robot.compareTo(destination, true) then
+            robot.transferTo(destination)
+          end
+        end
+        if robot.count(slot) > 0 and robot.space(slot) > 0 then
+          candidates[#candidates + 1] = slot
+          partial[item.name] = candidates
+        end
+      end
+    end
+  end
+
+  function storage.reserveHarvest()
+    storage.compact()
+    local free = 0
+    for slot = 1, robot.inventorySize() do
+      if robot.count(slot) == 0 then free = free + 1 end
+    end
+    assert(free >= 2, "Для снятия растения нужны два свободных слота робота")
+  end
+
+  function storage.check()
+    atBuffer(function(side, size)
+      for slot, packet in pairs(state.packets) do
+        local stack = slot <= size and inv.getStackInSlot(side, slot)
+        if not stack then
+          state.packets[slot] = nil
+        else
+          assert(stack.name == config.seed, "Содержимое занятого слота буфера изменено: " .. slot)
+        end
+      end
+    end)
+  end
+
+  function storage.take(slot, packet)
+    return atBuffer(function(side)
+      local stack = inv.getStackInSlot(side, slot)
+      assert(stack and stack.name == config.seed and state.packets[slot] == packet and not packet.result,
+        "Пакет в буфере изменился: " .. slot)
+      local itemSlot = suck(side, slot, 1)
+      if not inv.getStackInSlot(side, slot) then state.packets[slot] = nil end
+      storage.save()
+      return itemSlot
+    end)
+  end
+
+  local function unload(slots)
+    if #slots == 0 then return end
+    atWaste(function(side, size)
+      for _, slot in ipairs(slots) do deposit(side, size, slot) end
+    end)
+  end
+
+  function storage.discardPacket(packet)
+    local discarded = atBuffer(function(side)
+      for slot, stored in pairs(state.packets) do
+        if stored == packet then
+          local item = inv.getStackInSlot(side, slot)
+          if item then
+            assert(item.name == config.seed, "В слоте буфера оказался другой предмет")
+            local itemSlot = suck(side, slot, item.size)
+            state.packets[slot] = nil
+            storage.save()
+            return itemSlot
+          end
+        end
+      end
+    end)
+    if discarded then unload({discarded}) end
+  end
+
+  local function drainVacuum(keepSeeds)
+    machine.go(config.center)
+    local size = assert(inv.getInventorySize(sides.up), "Нужен вакуумный сундук над роботом в клетке 5")
+    local complete = true
+    for pass = 1, 2 do
+      for slot = 1, size do
+        local item = inv.getStackInSlot(sides.up, slot)
+        if item and not vacant() then
+          local waste = {}
+          for _, entry in ipairs(loose()) do
+            if not keepSeeds or entry.name ~= config.seed then waste[#waste + 1] = entry.slot end
+          end
+          if #waste == 0 then
+            complete, keepSeeds = false, false
+            for _, entry in ipairs(loose()) do waste[#waste + 1] = entry.slot end
+          end
+          assert(#waste > 0, "Освободи слоты для вакуумного сбора")
+          unload(waste)
+          machine.go(config.center)
+          item = inv.getStackInSlot(sides.up, slot)
+        end
+        if item then suck(sides.up, slot, item.size) end
+      end
+      if pass == 1 then os.sleep(0.35) end
+    end
+    machine.home()
+    return complete
+  end
+
+  local function storeSeeds(seedSlots, crop, completedJob)
+    return atBuffer(function(side, size)
+      local count = 0
+      for _, itemSlot in ipairs(seedSlots) do
+        robot.select(itemSlot)
+        for slot = 1, size do
+          if robot.count(itemSlot) == 0 then break end
+          local packet = state.packets[slot]
+          local same = packet and packet.id == crop.id and packet.gr == crop.gr
+            and packet.ga == crop.ga and packet.re == crop.re and packet.job == completedJob
+            and (not not packet.result) == (completedJob ~= nil)
+          if same or not inv.getStackInSlot(side, slot) then
+            if not same then
+              state.order = state.order + 1
+              state.packets[slot] = {id = crop.id, gr = crop.gr, ga = crop.ga, re = crop.re,
+                result = completedJob ~= nil, job = completedJob, order = state.order}
+              storage.save()
+            end
+            local before = robot.count(itemSlot)
+            inv.dropIntoSlot(side, slot)
+            count = count + before - robot.count(itemSlot)
+          end
+        end
+        assert(robot.count(itemSlot) == 0, "Промежуточный сундук заполнен. Семена остались в роботе")
+      end
+      return count
+    end)
+  end
+
+  function storage.returnSeed(itemSlot, packet)
+    if robot.count(itemSlot) > 0 then storeSeeds({itemSlot}, packet, nil) end
+  end
+
+  function storage.collect(crop, completedJob)
+    -- Сбор одной операции завершается до следующего удара по культуре.
+    os.sleep(config.pickupDelay)
+    if not drainVacuum(crop ~= nil) then
+      print("Сбор не поместился в инвентарь, пакет отправлен в МЭ")
+      crop = nil
+    end
+    local seedSlots, waste = {}, {}
+    for _, item in ipairs(loose()) do
+      local dest = crop and item.name == config.seed and seedSlots or waste
+      dest[#dest + 1] = item.slot
+    end
+    if #seedSlots > 1 then
+      robot.select(seedSlots[1])
+      for index = 2, #seedSlots do
+        if not robot.compareTo(seedSlots[index], true) then
+          print("Смешанный пакет из вакуумного сундука отправлен в МЭ")
+          for _, slot in ipairs(seedSlots) do waste[#waste + 1] = slot end
+          seedSlots = {}
+          break
+        end
+      end
+    end
+    unload(waste)
+    if #seedSlots == 0 then return 0 end
+    return storeSeeds(seedSlots, crop, completedJob)
+  end
+
+  return storage
+end
+]=],
+  ["lower.lua"] = [=[
+local farm = dofile("/home/ore_farm/common.lua")
+local computer = require("computer")
+local config = farm.config
+local mode, host = ...
+local chargePath = "/home/ore_farm/lower-charge-distance"
+
+local function steps(value)
+  return value and value:match("^%s*%d+%s*$") and tonumber(value)
+end
+
+if mode == "charge" then
+  io.write("Сколько блоков ехать налево от парковки до позиции зарядки? ")
+  local input = io.read("*l")
+  if not input or not input:find("%S") then return end
+  local distance = steps(input)
+  assert(distance and distance > 0 and distance < math.huge, "Введи целое положительное число блоков")
+  local file = assert(io.open(chargePath, "w"))
+  assert(file:write(input, "\n"))
+  assert(file:flush())
+  file:close()
+  print(("Сохранено: налево от парковки, %s блоков. Порог зарядки — ниже 30%%."):format(tostring(distance)))
+  return
+end
+
+assert(mode == "observe" or mode == "once" or mode == "run",
+  "Режимы: charge | observe|once|run АДРЕС_МОДЕМА_ПК")
+local distance
+if mode ~= "observe" then
+  local file = io.open(chargePath, "r")
+  if file then
+    distance = steps(file:read("*l"))
+    file:close()
+    assert(distance and distance > 0 and distance < math.huge, "Настрой расстояние через lower.lua charge")
+  end
+end
+local scan = farm.client(host)
+local machine = farm.robot()
+local robot, up = machine.robot, machine.sides.up
+local air = "minecraft:air"
+
+local function rechargeIfLow()
+  if not distance then return end
+  local capacity = computer.maxEnergy()
+  if computer.energy() >= capacity * 0.30 then return end
+
+  print(("Заряд ниже 30%%. Еду к заряднику: %s блоков налево от парковки."):format(tostring(distance)))
+  machine.toCharger(distance)
+  local best = computer.energy()
+  local progressAt = computer.uptime()
+  while computer.energy() < capacity * 0.95 do
+    os.sleep(2)
+    local energy = computer.energy()
+    if energy > best then
+      best, progressAt = energy, computer.uptime()
+    end
+    assert(computer.uptime() - progressAt < 60,
+      "Заряд не растёт. Робот у зарядника, проверь питание и расстояние")
+  end
+  machine.home()
+  print("Робот зарядился и вернулся на парковку")
+end
+
+local managed = {}
+for _, target in pairs(config.targets) do
+  for _, block in ipairs(target.blocks or {}) do managed[block] = true end
+end
+
+local lastMessage = {}
+local function report(cell, message)
+  if lastMessage[cell] ~= message then
+    print(("%d: %s"):format(cell, message))
+    lastMessage[cell] = message
+  end
+end
+
+local function accepted(block, target)
+  for _, allowed in ipairs(target.blocks) do
+    if block == allowed then return true end
+  end
+  return false
+end
+
+local function service(cell)
+  local sampled, reason = scan(cell)
+  local target = sampled and config.targets[sampled.id]
+  if mode == "observe" then
+    machine.go(cell)
+    local crop = sampled and (sampled.id == "" and "пусто" or sampled.id) or tostring(reason)
+    local needs = target and target.blocks and table.concat(target.blocks, " или ") or "—"
+    local approval = sampled and sampled.approved and "подтверждён" or "без подтверждения"
+    return report(cell, ("%s, %s, сверху %s, нужно %s"):format(crop, approval, machine.block(up), needs))
+  end
+  if not sampled then return report(cell, tostring(reason)) end
+  if sampled.size < 1 or not target or not target.blocks then return end
+  if not sampled.approved then return end
+
+  machine.go(cell)
+  local block = machine.block(up)
+  if accepted(block, target) then
+    lastMessage[cell] = nil
+    return
+  end
+  if block ~= air and not managed[block] then
+    return report(cell, "пропускаю неизвестный опорный блок " .. block)
+  end
+  local wanted
+  for _, choice in ipairs(target.blocks) do
+    if machine.selectItem(choice) then
+      wanted = choice
+      break
+    end
+  end
+  if not wanted then return report(cell, "нет в инвентаре " .. table.concat(target.blocks, " / ")) end
+
+  if machine.block(up) ~= block then return report(cell, "блок сверху изменился") end
+  local function stillApproved()
+    local current = scan(cell)
+    return current and current.approved and current.id == sampled.id and current.size >= sampled.size
+      and current.gr == sampled.gr and current.ga == sampled.ga and current.re == sampled.re
+  end
+  if block ~= air then
+    if not stillApproved() then return end
+    robot.swingUp(up)
+    if machine.block(up) ~= air then return report(cell, "не удалось снять " .. block) end
+  end
+  if not machine.selectItem(wanted) then return report(cell, "пропал блок " .. wanted) end
+  if not stillApproved() then return end
+  local placed, failure = robot.placeUp()
+  if machine.block(up) ~= wanted then
+    return report(cell, "блок не установлен: " .. tostring(failure or placed))
+  end
+  report(cell, sampled.id .. " → " .. wanted)
+end
+
+repeat
+  for _, cell in ipairs(config.route) do
+    rechargeIfLow()
+    service(cell)
+    os.sleep(0.1)
+  end
+  machine.home()
+  rechargeIfLow()
+  if mode == "run" then os.sleep(3) end
+until mode ~= "run"
+]=],
+}
+
+local fs = require("filesystem")
+local roles = {
+  pc = {"config.lua", "common.lua", "sensor.lua"},
+  upper = {"config.lua", "common.lua", "buffer.lua", "upper.lua"},
+  lower = {"config.lua", "common.lua", "lower.lua"},
+}
+local role = ...
+if not role then
+  print("pc: sensor computer | upper: upper robot | lower: lower robot")
+  io.write("Device (pc / upper / lower): ")
+  local input = io.read("*l")
+  role = input and input:match("^%s*(%a+)%s*$")
+end
+local selected = assert(role and roles[role:lower()], "Choose pc, upper or lower.")
+local root = "/home/ore_farm"
+if not fs.exists(root) then assert(fs.makeDirectory(root)) end
+assert(fs.isDirectory(root), root .. " is not a directory")
+
+local stamp = 1
+local staging = root .. "/.install-" .. stamp
+while fs.exists(staging) do
+  stamp = stamp + 1
+  staging = root .. "/.install-" .. stamp
+end
+assert(fs.makeDirectory(staging))
+
+local installed, backedUp = {}, {}
+local ok, failure = pcall(function()
+  for _, name in ipairs(selected) do
+    local file = assert(io.open(staging .. "/" .. name, "wb"))
+    local saved, reason = file:write(files[name])
+    if saved then saved, reason = file:flush() end
+    file:close()
+    assert(saved, "Cannot stage " .. name .. ": " .. tostring(reason))
+  end
+  for _, name in ipairs(selected) do
+    local destination = root .. "/" .. name
+    if fs.exists(destination) then
+      assert(not fs.isDirectory(destination), destination .. " is a directory")
+      assert(fs.rename(destination, staging .. "/" .. name .. ".old"))
+      backedUp[#backedUp + 1] = name
+    end
+    assert(fs.rename(staging .. "/" .. name, destination))
+    installed[#installed + 1] = name
+  end
+end)
+
+if not ok then
+  for _, name in ipairs(installed) do
+    assert(fs.remove(root .. "/" .. name), "Rollback failed. Backups: " .. staging)
+  end
+  for _, name in ipairs(backedUp) do
+    assert(fs.rename(staging .. "/" .. name .. ".old", root .. "/" .. name),
+      "Rollback failed. Backups: " .. staging)
+  end
+end
+for _, name in ipairs(selected) do
+  local path = staging .. "/" .. name .. (ok and ".old" or "")
+  if fs.exists(path) then fs.remove(path) end
+end
+fs.remove(staging)
+assert(ok, failure)
+print("Installed " .. role:lower() .. " in " .. root)
