@@ -734,8 +734,8 @@ local function same(a, b)
   return a.id == b.id and a.gr == b.gr and a.ga == b.ga and a.re == b.re
 end
 
-local function perfect(crop)
-  return crop.gr == 31 and crop.ga == 31 and crop.re == 0
+local function isResult(crop)
+  return crop.gr == 31 and crop.ga == 31 and (crop.re == 0 or crop.re == 1)
 end
 
 local function improves(seed, plant)
@@ -1075,11 +1075,12 @@ assert(not stageArg or (stage and stage % 1 == 0 and stage >= 2
 assert(not stage or not config.targets[state.target.id].blocks
   or stage == config.targets[state.target.id].stage, "Культура с рудой должна дойти до полной зрелости")
 
-local function finishCulture()
+local function finishCulture(result)
   local id = state.target.id
   state.target, state.started = nil, false
   storage.save()
-  print("Готово: " .. id .. " 31/31/0. Следующий вид можно выбрать через upper.lua select.")
+  print(("Готово: %s %d/%d/%d. Следующий вид можно выбрать через upper.lua select.")
+    :format(id, result.gr, result.ga, result.re))
 end
 
 local waiting
@@ -1156,14 +1157,14 @@ local warnedParents
 local function pass()
   for _, packet in pairs(state.packets) do
     if packet.result and packet.job == state.target.job then
-      finishCulture()
+      finishCulture(packet)
       return
     end
   end
   for _, packet in pairs(state.packets) do
-    if not packet.result and packet.id == state.target.id and perfect(packet) then
+    if not packet.result and packet.id == state.target.id and isResult(packet) then
       packet.result, packet.job = true, state.target.job
-      finishCulture()
+      finishCulture(packet)
       return
     end
   end
@@ -1215,10 +1216,10 @@ local function pass()
       local active = state.target.id == crop.id
       local reason = rejection(crop)
       if reason or crop.size >= harvestStage(crop.id) then
-        local result = active and perfect(crop) and state.target.job or nil
+        local result = active and isResult(crop) and state.target.job or nil
         local collected = cut(cell, crop, not reason, result, reason)
         if result and collected and collected > 0 and storage.flush() > 0 then
-          finishCulture()
+          finishCulture(crop)
           return
         end
       end
