@@ -229,6 +229,16 @@ end
 
 local vacuumDirty, looseSeedRisk = false, true
 
+local function protectedCrop(crop)
+  return config.targets[crop.id] ~= nil and strong(crop)
+end
+
+local function harvestStage(id)
+  if id == state.target.id and stage then return stage end
+  local target = config.targets[id]
+  return target and target.stage
+end
+
 local function clearWeed(cell)
   local stickSlot = sticks(2, cell)
   machine.go(cell)
@@ -268,7 +278,7 @@ local function cut(cell, expected, keep, result, discardReason)
     return
   end
   if not crop or not same(crop, expected) or crop.size < expected.size then return end
-  if crop.id == state.target.id and strong(crop) and crop.size < (stage or config.targets[crop.id].stage) then
+  if protectedCrop(crop) and crop.size < harvestStage(crop.id) then
     print(("Клетка %d: оставляю подходящий росток %s до зрелости"):format(cell, crop.id))
     return
   end
@@ -354,8 +364,8 @@ local function choose(accept)
 end
 
 local function plant(cell, previous, slot, packet, held)
-  local suitableParent = previous.id == state.target.id and strong(previous)
-  if suitableParent and previous.size < config.targets[previous.id].stage then return false end
+  local suitableParent = protectedCrop(previous)
+  if suitableParent and previous.size < harvestStage(previous.id) then return false end
   if previous.id ~= "" then
     if cut(cell, previous, suitableParent) == nil then return false end
   end
@@ -473,8 +483,8 @@ local function pass()
   for _, cell in ipairs(config.route) do
     local crop = beds[cell]
     local target = config.targets[crop.id]
-    if crop.id == state.target.id and strong(crop) and crop.size >= 1
-      and target and target.blocks and (config.cells[cell] == "P" or crop.size < (stage or target.stage)) then
+    if protectedCrop(crop) and crop.size >= 1
+      and target.blocks and (config.cells[cell] == "P" or crop.size < harvestStage(crop.id)) then
       scan(cell, "approve", crop)
     end
   end
@@ -490,11 +500,10 @@ local function pass()
     local crop = scan(cell)
     if crop and crop.id ~= "" and crop.id ~= "weed" and not pendingRepair[cell] then
       local active = state.target.id == crop.id
-      local reject = not active or not strong(crop)
-      local target = config.targets[crop.id]
-      if reject or (target and crop.size >= (stage or target.stage)) then
+      local reject = not protectedCrop(crop)
+      if reject or crop.size >= harvestStage(crop.id) then
         local result = active and state.started and perfect(crop) and state.target.job or nil
-        local reason = not active and ("выбрано " .. state.target.id) or "гены вне порога 29/29/2"
+        local reason = not config.targets[crop.id] and "вида нет в общем списке" or "гены вне порога 29/29/2"
         local collected = cut(cell, crop, not reject, result, reject and reason or nil)
         if result and collected and collected > 0 and storage.flush() > 0 then
           finishCulture()

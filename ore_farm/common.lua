@@ -169,13 +169,14 @@ function farm.robot()
   function machine.block(side)
     local block, reason = geolyzer.analyze(side)
     assert(block and type(block.name) == "string", reason or "Геолайзер не вернул ID блока")
-    return block.name
+    return block.name, block.metadata
   end
 
-  function machine.selectItem(name, minimum)
+  function machine.selectItem(name, minimum, damage)
     for slot = 1, robot.inventorySize() do
       local stack = inventory.getStackInInternalSlot(slot)
-      if stack and stack.name == name and stack.size >= (minimum or 1) then
+      if stack and stack.name == name and stack.size >= (minimum or 1)
+        and (damage == nil or stack.damage == damage) then
         robot.select(slot)
         return slot
       end

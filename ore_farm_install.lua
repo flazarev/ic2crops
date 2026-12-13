@@ -17,12 +17,18 @@ return {
   starter = "stickreed",
   trowel = "IC2:itemWeedingTrowel",
   targets = {
-    ferru = {label = "железо", stage = 4, blocks = {"minecraft:iron_ore", "minecraft:iron_block"}},
-    aurelia = {label = "золото", stage = 5, blocks = {"minecraft:gold_ore", "minecraft:gold_block"}},
-    cyprium = {label = "медь", stage = 4, blocks = {"IC2:blockOreCopper"}},
-    stagnium = {label = "олово", stage = 4, blocks = {"IC2:blockOreTin"}},
-    plumbiscus = {label = "свинец", stage = 4, blocks = {"IC2:blockOreLead"}},
-    shining = {label = "серебро", stage = 5},
+    ferru = {label = "железо", stage = 4, blocks = {{name = "minecraft:iron_ore"}}},
+    aurelia = {label = "золото", stage = 5, blocks = {{name = "minecraft:gold_ore"}}},
+    cyprium = {label = "медь", stage = 4, blocks = {
+      {name = "IC2:blockOreCopper"}, {name = "ThermalFoundation:Ore", damage = 0},
+    }},
+    stagnium = {label = "олово", stage = 4, blocks = {
+      {name = "IC2:blockOreTin"}, {name = "ThermalFoundation:Ore", damage = 1},
+    }},
+    plumbiscus = {label = "свинец", stage = 4, blocks = {
+      {name = "IC2:blockOreLead"}, {name = "ThermalFoundation:Ore", damage = 3},
+    }},
+    shining = {label = "серебро", stage = 5, blocks = {{name = "ThermalFoundation:Ore", damage = 2}}},
     coffee = {label = "кофе", stage = 5},
     hops = {label = "хмель", stage = 7},
   },
@@ -200,13 +206,14 @@ function farm.robot()
   function machine.block(side)
     local block, reason = geolyzer.analyze(side)
     assert(block and type(block.name) == "string", reason or "Геолайзер не вернул ID блока")
-    return block.name
+    return block.name, block.metadata
   end
 
-  function machine.selectItem(name, minimum)
+  function machine.selectItem(name, minimum, damage)
     for slot = 1, robot.inventorySize() do
       local stack = inventory.getStackInInternalSlot(slot)
-      if stack and stack.name == name and stack.size >= (minimum or 1) then
+      if stack and stack.name == name and stack.size >= (minimum or 1)
+        and (damage == nil or stack.damage == damage) then
         robot.select(slot)
         return slot
       end
@@ -749,6 +756,16 @@ end
 
 local vacuumDirty, looseSeedRisk = false, true
 
+local function protectedCrop(crop)
+  return config.targets[crop.id] ~= nil and strong(crop)
+end
+
+local function harvestStage(id)
+  if id == state.target.id and stage then return stage end
+  local target = config.targets[id]
+  return target and target.stage
+end
+
 local function clearWeed(cell)
   local stickSlot = sticks(2, cell)
   machine.go(cell)
@@ -788,7 +805,7 @@ local function cut(cell, expected, keep, result, discardReason)
     return
   end
   if not crop or not same(crop, expected) or crop.size < expected.size then return end
-  if crop.id == state.target.id and strong(crop) and crop.size < (stage or config.targets[crop.id].stage) then
+  if protectedCrop(crop) and crop.size < harvestStage(crop.id) then
     print(("Клетка %d: оставляю подходящий росток %s до зрелости"):format(cell, crop.id))
     return
   end
@@ -874,8 +891,8 @@ local function choose(accept)
 end
 
 local function plant(cell, previous, slot, packet, held)
-  local suitableParent = previous.id == state.target.id and strong(previous)
-  if suitableParent and previous.size < config.targets[previous.id].stage then return false end
+  local suitableParent = protectedCrop(previous)
+  if suitableParent and previous.size < harvestStage(previous.id) then return false end
   if previous.id ~= "" then
     if cut(cell, previous, suitableParent) == nil then return false end
   end
@@ -993,8 +1010,8 @@ local function pass()
   for _, cell in ipairs(config.route) do
     local crop = beds[cell]
     local target = config.targets[crop.id]
-    if crop.id == state.target.id and strong(crop) and crop.size >= 1
-      and target and target.blocks and (config.cells[cell] == "P" or crop.size < (stage or target.stage)) then
+    if protectedCrop(crop) and crop.size >= 1
+      and target.blocks and (config.cells[cell] == "P" or crop.size < harvestStage(crop.id)) then
       scan(cell, "approve", crop)
     end
   end
@@ -1010,11 +1027,10 @@ local function pass()
     local crop = scan(cell)
     if crop and crop.id ~= "" and crop.id ~= "weed" and not pendingRepair[cell] then
       local active = state.target.id == crop.id
-      local reject = not active or not strong(crop)
-      local target = config.targets[crop.id]
-      if reject or (target and crop.size >= (stage or target.stage)) then
+      local reject = not protectedCrop(crop)
+      if reject or crop.size >= harvestStage(crop.id) then
         local result = active and state.started and perfect(crop) and state.target.job or nil
-        local reason = not active and ("выбрано " .. state.target.id) or "гены вне порога 29/29/2"
+        local reason = not config.targets[crop.id] and "вида нет в общем списке" or "гены вне порога 29/29/2"
         local collected = cut(cell, crop, not reject, result, reject and reason or nil)
         if result and collected and collected > 0 and storage.flush() > 0 then
           finishCulture()
@@ -1467,9 +1483,10 @@ local function rechargeIfLow()
   print("Робот зарядился и вернулся на парковку")
 end
 
-local managed = {}
+-- Блоки, поставленные ранней версией, можно снять, но они больше не используются как опоры.
+local managed = {{name = "minecraft:iron_block"}, {name = "minecraft:gold_block"}}
 for _, target in pairs(config.targets) do
-  for _, block in ipairs(target.blocks or {}) do managed[block] = true end
+  for _, block in ipairs(target.blocks or {}) do managed[#managed + 1] = block end
 end
 
 local lastMessage, knownBlocks = {}, {}
@@ -1480,11 +1497,30 @@ local function report(cell, message)
   end
 end
 
-local function accepted(block, target)
-  for _, allowed in ipairs(target.blocks) do
-    if block == allowed then return true end
+local function matches(block, allowed)
+  return block and block.name == allowed.name and (allowed.damage == nil or allowed.damage == block.damage)
+end
+
+local function accepted(block, choices)
+  for _, allowed in ipairs(choices) do
+    if matches(block, allowed) then return true end
   end
   return false
+end
+
+local function above()
+  local name, damage = machine.block(up)
+  return {name = name, damage = damage}
+end
+
+local function blockLabel(block)
+  return block.damage and block.damage ~= 0 and (block.name .. " [" .. block.damage .. "]") or block.name
+end
+
+local function labels(blocks)
+  local names = {}
+  for index, block in ipairs(blocks) do names[index] = blockLabel(block) end
+  return table.concat(names, " / ")
 end
 
 local function service(cell)
@@ -1493,55 +1529,60 @@ local function service(cell)
   if mode == "observe" then
     machine.go(cell)
     local crop = sampled and (sampled.id == "" and "пусто" or sampled.id) or tostring(reason)
-    local needs = target and target.blocks and table.concat(target.blocks, " или ") or "—"
+    local needs = target and target.blocks and labels(target.blocks) or "—"
     local approval = sampled and sampled.approved and "подтверждён" or "без подтверждения"
-    return report(cell, ("%s, %s, сверху %s, нужно %s"):format(crop, approval, machine.block(up), needs))
+    return report(cell, ("%s, %s, сверху %s, нужно %s"):format(crop, approval, blockLabel(above()), needs))
   end
   if not sampled then return report(cell, tostring(reason)) end
   if sampled.size < 1 or not target or not target.blocks then return end
   if not sampled.approved then return end
 
-  if accepted(knownBlocks[cell], target) then return end
+  if accepted(knownBlocks[cell], target.blocks) then return end
   local wanted
   for _, choice in ipairs(target.blocks) do
-    if machine.selectItem(choice) then
+    if machine.selectItem(choice.name, 1, choice.damage) then
       wanted = choice
       break
     end
   end
-  if not wanted then return report(cell, "нет в инвентаре " .. table.concat(target.blocks, " / ")) end
+  if not wanted then return report(cell, "нет в инвентаре " .. labels(target.blocks)) end
 
   machine.go(cell)
-  local block = machine.block(up)
+  local block = above()
   knownBlocks[cell] = block
-  if accepted(block, target) then
+  if accepted(block, target.blocks) then
     lastMessage[cell] = nil
     return
   end
-  if block ~= air and not managed[block] then
-    return report(cell, "пропускаю неизвестный опорный блок " .. block)
+  if block.name ~= air and not accepted(block, managed) then
+    return report(cell, "пропускаю неизвестный опорный блок " .. blockLabel(block))
   end
 
-  if machine.block(up) ~= block then return report(cell, "блок сверху изменился") end
+  local currentBlock = above()
+  if currentBlock.name ~= block.name or currentBlock.damage ~= block.damage then
+    return report(cell, "блок сверху изменился")
+  end
   local function stillApproved()
     local current = scan(cell)
     return current and current.approved and current.id == sampled.id and current.size >= sampled.size
       and current.gr == sampled.gr and current.ga == sampled.ga and current.re == sampled.re
   end
-  if block ~= air then
+  if block.name ~= air then
     if not stillApproved() then return end
     robot.swingUp(up)
-    knownBlocks[cell] = machine.block(up)
-    if knownBlocks[cell] ~= air then return report(cell, "не удалось снять " .. block) end
+    knownBlocks[cell] = above()
+    if knownBlocks[cell].name ~= air then return report(cell, "не удалось снять " .. blockLabel(block)) end
   end
-  if not machine.selectItem(wanted) then return report(cell, "пропал блок " .. wanted) end
+  if not machine.selectItem(wanted.name, 1, wanted.damage) then
+    return report(cell, "пропал блок " .. blockLabel(wanted))
+  end
   if not stillApproved() then return end
   local placed, failure = robot.placeUp()
-  knownBlocks[cell] = machine.block(up)
-  if knownBlocks[cell] ~= wanted then
+  knownBlocks[cell] = above()
+  if not matches(knownBlocks[cell], wanted) then
     return report(cell, "блок не установлен: " .. tostring(failure or placed))
   end
-  report(cell, sampled.id .. " → " .. wanted)
+  report(cell, sampled.id .. " → " .. blockLabel(wanted))
 end
 
 repeat
