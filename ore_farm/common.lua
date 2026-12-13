@@ -5,7 +5,7 @@ local config = dofile("/home/ore_farm/config.lua")
 local farm = {config = config}
 
 function farm.cropName(id)
-  local name = id:lower():gsub("^ic2:", "")
+  local name = id:match("^%s*(.-)%s*$"):lower():gsub("^ic2:%s*", "")
   return name == "stickyreed" and "stickreed" or name
 end
 

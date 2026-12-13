@@ -36,7 +36,7 @@ local config = dofile("/home/ore_farm/config.lua")
 local farm = {config = config}
 
 function farm.cropName(id)
-  local name = id:lower():gsub("^ic2:", "")
+  local name = id:match("^%s*(.-)%s*$"):lower():gsub("^ic2:%s*", "")
   return name == "stickyreed" and "stickreed" or name
 end
 
@@ -635,6 +635,11 @@ local function strong(crop)
   return farm.goodGenes(crop.gr, crop.ga, crop.re)
 end
 
+local function rejection(crop)
+  if not config.targets[crop.id] then return "вида нет в общем списке (ID: " .. crop.id .. ")" end
+  if not strong(crop) then return "гены вне порога 29/29/2" end
+end
+
 local function better(a, b)
   if not b then return true end
   local aScore, bScore = a.gr + a.ga - a.re, b.gr + b.ga - b.re
@@ -710,7 +715,10 @@ if mode == "observe" or mode == "check" then
     end
     local crop, reason = scan(cell)
     local block = mode == "observe" and machine.block(down)
-    if crop then print(cell, block or "", crop.id, crop.size, crop.gr, crop.ga, crop.re, crop.weedEx or "?")
+    if crop then
+      local decision = crop.id == "weed" and "сорняк" or crop.id == "" and "пусто"
+        or rejection(crop) or "оставить до зрелости"
+      print(cell, block or "", crop.id, crop.size, crop.gr, crop.ga, crop.re, crop.weedEx or "?", decision)
     else print(cell, tostring(reason)) end
   end
   if mode == "observe" then machine.home() end
@@ -854,7 +862,7 @@ end
 local vacuumDirty, looseSeedRisk = false, true
 
 local function protectedCrop(crop)
-  return config.targets[crop.id] ~= nil and strong(crop)
+  return rejection(crop) == nil
 end
 
 local function harvestStage(id)
@@ -910,6 +918,8 @@ local function cut(cell, expected, keep, result, discardReason)
   end
   local revoked = scan(cell, "revoke")
   if not revoked or not same(revoked, crop) or revoked.size < expected.size then return end
+  -- Решение о ранней отбраковке сверяем по общему списку, а не по рабочей культуре.
+  if discardReason and not rejection(revoked) then return end
   if not robot.swingDown(down) then return end
   vacuumDirty = true
   if config.cells[cell] == "C" then pendingSecond[cell] = true end
@@ -1040,7 +1050,7 @@ storage.compact()
 storage.refillSticks()
 sticks(3)
 
-print("Рабочая культура: " .. state.target.id)
+print("Рабочая культура: " .. state.target.id .. ". Отбор ростков по общему списку.")
 assert(not stageArg or (stage and stage % 1 == 0 and stage >= 2
   and stage <= config.targets[state.target.id].stage), "Недопустимая стадия сбора для выбранной культуры")
 assert(not stage or not config.targets[state.target.id].blocks
@@ -1129,11 +1139,10 @@ local function pass()
     local crop = scan(cell)
     if crop and crop.id ~= "" and crop.id ~= "weed" and not pendingRepair[cell] then
       local active = state.target.id == crop.id
-      local reject = not protectedCrop(crop)
-      if reject or crop.size >= harvestStage(crop.id) then
+      local reason = rejection(crop)
+      if reason or crop.size >= harvestStage(crop.id) then
         local result = active and state.started and perfect(crop) and state.target.job or nil
-        local reason = not config.targets[crop.id] and "вида нет в общем списке" or "гены вне порога 29/29/2"
-        local collected = cut(cell, crop, not reject, result, reject and reason or nil)
+        local collected = cut(cell, crop, not reason, result, reason)
         if result and collected and collected > 0 and storage.flush() > 0 then
           finishCulture()
           return
