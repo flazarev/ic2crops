@@ -31,6 +31,89 @@ function farm.position(cell)
   return math.floor((cell - 1) / 3) + 1, (cell - 1) % 3 + 1
 end
 
+function farm.chargeSettings(path, edit, allowParking)
+  local function parse(input)
+    if not input or not input:match("^%s*%d+%s*$") then return end
+    local distance = tonumber(input)
+    if distance < math.huge and (allowParking or distance > 0) then return distance end
+  end
+  local message = allowParking and "Введи число блоков налево или 0 для зарядки на парковке"
+    or "Введи целое положительное число блоков"
+  if edit then
+    io.write("Расстояние налево от парковки" .. (allowParking and " (0 — зарядка на парковке)" or "") .. ": ")
+    local input = io.read("*l")
+    if not input or not input:find("%S") then return end
+    local distance = assert(parse(input), message)
+    local file = assert(io.open(path, "w"))
+    assert(file:write(tostring(distance), "\n"))
+    assert(file:flush())
+    file:close()
+    print(distance == 0 and "Зарядка на парковке. Порог — ниже 30%."
+      or ("Расстояние налево: %s блоков. Порог — ниже 30%%."):format(tostring(distance)))
+    return
+  end
+  local file = io.open(path, "r")
+  if not file then return allowParking and 0 or nil end
+  local distance = parse(file:read("*l"))
+  file:close()
+  return assert(distance, message .. " (режим charge)")
+end
+
+function farm.recharger(machine, distance, logPath)
+  if not distance then return function() end end
+
+  local function step(phase, action, ...)
+    local ok, err = pcall(action, ...)
+    if ok then return end
+    local message = ("Зарядка, %s, остаток %.1f%%: %s")
+      :format(phase, 100 * computer.energy() / computer.maxEnergy(), tostring(err))
+    pcall(function()
+      local file = assert(io.open(logPath, "a"))
+      assert(file:write(message, "\n"))
+      assert(file:flush())
+      file:close()
+    end)
+    error(message, 0)
+  end
+
+  local function waitForCharge(capacity)
+    local best = computer.energy()
+    local progressAt = computer.uptime()
+    while computer.energy() < capacity * 0.95 do
+      os.sleep(2)
+      local energy = computer.energy()
+      if energy > best then best, progressAt = energy, computer.uptime() end
+      if computer.uptime() - progressAt >= 60 then
+        return false
+      end
+    end
+    return true
+  end
+
+  return function()
+    local capacity = computer.maxEnergy()
+    if computer.energy() >= capacity * 0.30 then return end
+    print(distance == 0 and "Заряд ниже 30%. Возвращаюсь на парковку для зарядки."
+      or ("Заряд ниже 30%%. Еду к заряднику: %s блоков налево от парковки."):format(tostring(distance)))
+    step("возврат с грядки на парковку", machine.home, 4)
+    if distance > 0 then step("путь от парковки до зарядника", machine.toCharger, distance, 4) end
+    local charged
+    local ok, failure = pcall(step, "ожидание у зарядника", function()
+      charged = waitForCharge(capacity)
+      if not charged then error("Заряд не растёт. Проверь питание зарядника и расстояние", 0) end
+    end)
+    if not ok then
+      if charged == false then
+        print(failure)
+        computer.shutdown()
+      end
+      error(failure, 0)
+    end
+    step("возврат от зарядника", machine.home, 4)
+    print("Робот зарядился и вернулся на парковку")
+  end
+end
+
 function farm.client(host)
   local modem = component.modem
   modem.open(config.port)
@@ -104,40 +187,48 @@ function farm.robot()
   local row, col, facing = 4, 2, 0
   local machine = {robot = robot, sides = sides, inventory = inventory}
 
+  local function moveStep(action, instruction, attempts)
+    attempts = attempts or 1
+    local reason
+    for attempt = 1, attempts do
+      local ok
+      ok, reason = action()
+      if ok then return end
+      if reason == "not enough energy" then break end
+      if attempt < attempts then os.sleep(0.75) end
+    end
+    error(("%s: ряд %d, колонка %d, направление %d (%s)")
+      :format(instruction, row, col, facing, tostring(reason)), 0)
+  end
+
   -- Как в stickyreed.lua: с парковки направление 0 смотрит на клетку 8.
-  local function face(direction)
+  local function face(direction, attempts)
     local turns = (direction - facing) % 4
     if turns == 3 then
-      assert(robot.turnLeft())
+      moveStep(robot.turnLeft, "Поворот налево", attempts)
       facing = (facing + 3) % 4
     else
       for _ = 1, turns do
-        assert(robot.turnRight())
+        moveStep(robot.turnRight, "Поворот направо", attempts)
         facing = (facing + 1) % 4
       end
     end
   end
 
-  local function move()
-    local ok, reason = robot.forward()
-    assert(ok, ("Остановился на ряду %d, колонке %d, направление %d: %s")
-      :format(row, col, facing, tostring(reason)))
-  end
-
-  local function go(targetRow, targetCol)
+  local function go(targetRow, targetCol, attempts)
     if row ~= targetRow then
       local step = row < targetRow and 1 or -1
-      face(step == 1 and 2 or 0)
+      face(step == 1 and 2 or 0, attempts)
       while row ~= targetRow do
-        move()
+        moveStep(robot.forward, "Шаг вперёд", attempts)
         row = row + step
       end
     end
     if col ~= targetCol then
       local step = col < targetCol and 1 or -1
-      face(step == 1 and 1 or 3)
+      face(step == 1 and 1 or 3, attempts)
       while col ~= targetCol do
-        move()
+        moveStep(robot.forward, "Шаг вперёд", attempts)
         col = col + step
       end
     end
@@ -147,15 +238,15 @@ function farm.robot()
     go(farm.position(cell))
   end
 
-  function machine.home()
-    go(row, 2)
-    go(4, 2)
-    face(0)
+  function machine.home(attempts)
+    go(row, 2, attempts)
+    go(4, 2, attempts)
+    face(0, attempts)
   end
 
-  function machine.toCharger(distance)
-    machine.home()
-    go(4, 2 - distance)
+  function machine.toCharger(distance, attempts)
+    assert(row == 4 and col == 2 and facing == 0, "Робот должен быть на парковке лицом к клетке 8")
+    go(4, 2 - distance, attempts)
   end
 
   function machine.atParkingSide(direction, action)

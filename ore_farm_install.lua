@@ -62,6 +62,89 @@ function farm.position(cell)
   return math.floor((cell - 1) / 3) + 1, (cell - 1) % 3 + 1
 end
 
+function farm.chargeSettings(path, edit, allowParking)
+  local function parse(input)
+    if not input or not input:match("^%s*%d+%s*$") then return end
+    local distance = tonumber(input)
+    if distance < math.huge and (allowParking or distance > 0) then return distance end
+  end
+  local message = allowParking and "Введи число блоков налево или 0 для зарядки на парковке"
+    or "Введи целое положительное число блоков"
+  if edit then
+    io.write("Расстояние налево от парковки" .. (allowParking and " (0 — зарядка на парковке)" or "") .. ": ")
+    local input = io.read("*l")
+    if not input or not input:find("%S") then return end
+    local distance = assert(parse(input), message)
+    local file = assert(io.open(path, "w"))
+    assert(file:write(tostring(distance), "\n"))
+    assert(file:flush())
+    file:close()
+    print(distance == 0 and "Зарядка на парковке. Порог — ниже 30%."
+      or ("Расстояние налево: %s блоков. Порог — ниже 30%%."):format(tostring(distance)))
+    return
+  end
+  local file = io.open(path, "r")
+  if not file then return allowParking and 0 or nil end
+  local distance = parse(file:read("*l"))
+  file:close()
+  return assert(distance, message .. " (режим charge)")
+end
+
+function farm.recharger(machine, distance, logPath)
+  if not distance then return function() end end
+
+  local function step(phase, action, ...)
+    local ok, err = pcall(action, ...)
+    if ok then return end
+    local message = ("Зарядка, %s, остаток %.1f%%: %s")
+      :format(phase, 100 * computer.energy() / computer.maxEnergy(), tostring(err))
+    pcall(function()
+      local file = assert(io.open(logPath, "a"))
+      assert(file:write(message, "\n"))
+      assert(file:flush())
+      file:close()
+    end)
+    error(message, 0)
+  end
+
+  local function waitForCharge(capacity)
+    local best = computer.energy()
+    local progressAt = computer.uptime()
+    while computer.energy() < capacity * 0.95 do
+      os.sleep(2)
+      local energy = computer.energy()
+      if energy > best then best, progressAt = energy, computer.uptime() end
+      if computer.uptime() - progressAt >= 60 then
+        return false
+      end
+    end
+    return true
+  end
+
+  return function()
+    local capacity = computer.maxEnergy()
+    if computer.energy() >= capacity * 0.30 then return end
+    print(distance == 0 and "Заряд ниже 30%. Возвращаюсь на парковку для зарядки."
+      or ("Заряд ниже 30%%. Еду к заряднику: %s блоков налево от парковки."):format(tostring(distance)))
+    step("возврат с грядки на парковку", machine.home, 4)
+    if distance > 0 then step("путь от парковки до зарядника", machine.toCharger, distance, 4) end
+    local charged
+    local ok, failure = pcall(step, "ожидание у зарядника", function()
+      charged = waitForCharge(capacity)
+      if not charged then error("Заряд не растёт. Проверь питание зарядника и расстояние", 0) end
+    end)
+    if not ok then
+      if charged == false then
+        print(failure)
+        computer.shutdown()
+      end
+      error(failure, 0)
+    end
+    step("возврат от зарядника", machine.home, 4)
+    print("Робот зарядился и вернулся на парковку")
+  end
+end
+
 function farm.client(host)
   local modem = component.modem
   modem.open(config.port)
@@ -135,40 +218,48 @@ function farm.robot()
   local row, col, facing = 4, 2, 0
   local machine = {robot = robot, sides = sides, inventory = inventory}
 
+  local function moveStep(action, instruction, attempts)
+    attempts = attempts or 1
+    local reason
+    for attempt = 1, attempts do
+      local ok
+      ok, reason = action()
+      if ok then return end
+      if reason == "not enough energy" then break end
+      if attempt < attempts then os.sleep(0.75) end
+    end
+    error(("%s: ряд %d, колонка %d, направление %d (%s)")
+      :format(instruction, row, col, facing, tostring(reason)), 0)
+  end
+
   -- Как в stickyreed.lua: с парковки направление 0 смотрит на клетку 8.
-  local function face(direction)
+  local function face(direction, attempts)
     local turns = (direction - facing) % 4
     if turns == 3 then
-      assert(robot.turnLeft())
+      moveStep(robot.turnLeft, "Поворот налево", attempts)
       facing = (facing + 3) % 4
     else
       for _ = 1, turns do
-        assert(robot.turnRight())
+        moveStep(robot.turnRight, "Поворот направо", attempts)
         facing = (facing + 1) % 4
       end
     end
   end
 
-  local function move()
-    local ok, reason = robot.forward()
-    assert(ok, ("Остановился на ряду %d, колонке %d, направление %d: %s")
-      :format(row, col, facing, tostring(reason)))
-  end
-
-  local function go(targetRow, targetCol)
+  local function go(targetRow, targetCol, attempts)
     if row ~= targetRow then
       local step = row < targetRow and 1 or -1
-      face(step == 1 and 2 or 0)
+      face(step == 1 and 2 or 0, attempts)
       while row ~= targetRow do
-        move()
+        moveStep(robot.forward, "Шаг вперёд", attempts)
         row = row + step
       end
     end
     if col ~= targetCol then
       local step = col < targetCol and 1 or -1
-      face(step == 1 and 1 or 3)
+      face(step == 1 and 1 or 3, attempts)
       while col ~= targetCol do
-        move()
+        moveStep(robot.forward, "Шаг вперёд", attempts)
         col = col + step
       end
     end
@@ -178,15 +269,15 @@ function farm.robot()
     go(farm.position(cell))
   end
 
-  function machine.home()
-    go(row, 2)
-    go(4, 2)
-    face(0)
+  function machine.home(attempts)
+    go(row, 2, attempts)
+    go(4, 2, attempts)
+    face(0, attempts)
   end
 
-  function machine.toCharger(distance)
-    machine.home()
-    go(4, 2 - distance)
+  function machine.toCharger(distance, attempts)
+    assert(row == 4 and col == 2 and facing == 0, "Робот должен быть на парковке лицом к клетке 8")
+    go(4, 2 - distance, attempts)
   end
 
   function machine.atParkingSide(direction, action)
@@ -523,14 +614,22 @@ local farm = dofile("/home/ore_farm/common.lua")
 local config = farm.config
 local mode, host, stageArg = ...
 local stage = stageArg and tonumber(stageArg)
+local chargePath = "/home/ore_farm/upper-charge-distance"
 mode = mode or "select"
+if mode == "charge" then
+  farm.chargeSettings(chargePath, true, true)
+  return
+end
 assert(mode == "select" or mode == "check" or mode == "observe" or mode == "once" or mode == "run",
-  "Режимы: select | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
+  "Режимы: select | charge | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
 
 local machine = farm.robot()
 local robot, sides, inventory = machine.robot, machine.sides, machine.inventory
 local down = sides.down
 local air, farmland, tallGrass = "minecraft:air", "minecraft:farmland", "minecraft:tallgrass"
+local working = mode == "run" or mode == "once" or mode == "observe"
+local distance = working and farm.chargeSettings(chargePath, false, true) or nil
+local rechargeIfLow = farm.recharger(machine, distance, "/home/ore_farm/upper-charge.log")
 
 local function strong(crop)
   return farm.goodGenes(crop.gr, crop.ga, crop.re)
@@ -556,6 +655,7 @@ if mode ~= "observe" and mode ~= "check" then
     state.queue, state.active = nil, nil
   end
   state.nextJob = state.nextJob or 0
+  if state.target then rechargeIfLow() end
   storage.check()
 end
 
@@ -604,7 +704,10 @@ end
 local scan = farm.client(host)
 if mode == "observe" or mode == "check" then
   for _, cell in ipairs(config.route) do
-    if mode == "observe" then machine.go(cell) end
+    if mode == "observe" then
+      rechargeIfLow()
+      machine.go(cell)
+    end
     local crop, reason = scan(cell)
     local block = mode == "observe" and machine.block(down)
     if crop then print(cell, block or "", crop.id, crop.size, crop.gr, crop.ga, crop.re, crop.weedEx or "?")
@@ -761,6 +864,7 @@ local function harvestStage(id)
 end
 
 local function clearWeed(cell)
+  rechargeIfLow()
   local stickSlot = sticks(2, cell)
   machine.go(cell)
   for _ = 1, 3 do
@@ -785,6 +889,7 @@ end
 
 local function cut(cell, expected, keep, result, discardReason)
   if expected.id == "weed" then return clearWeed(cell) and 0 or nil end
+  rechargeIfLow()
   if not storage.harvestSpace() then storage.flush() end
   assert(storage.harvestSpace(), "Для снятия растения нужны два свободных слота робота")
   if keep and looseSeedRisk then
@@ -820,6 +925,7 @@ local function cut(cell, expected, keep, result, discardReason)
   local verified = restored and after and (not same(after, crop) or after.size < crop.size)
   local collected = 0
   if verified and keep then
+    rechargeIfLow()
     collected = storage.collect(crop, result)
     vacuumDirty, looseSeedRisk = false, false
   else
@@ -842,6 +948,7 @@ end
 
 local warnedMissing
 local function maintainBeds()
+  rechargeIfLow()
   local beds = snapshot()
   local missing = 0
   for cell = 1, #config.cells do
@@ -887,6 +994,7 @@ end
 local function plant(cell, previous, slot, packet, held)
   local suitableParent = protectedCrop(previous)
   if suitableParent and previous.size < harvestStage(previous.id) then return false end
+  rechargeIfLow()
   if previous.id ~= "" then
     if cut(cell, previous, suitableParent) == nil then return false end
   end
@@ -1054,6 +1162,7 @@ end
 
 repeat
   pass()
+  rechargeIfLow()
   if vacuumDirty then
     storage.collect()
     vacuumDirty, looseSeedRisk = false, false
@@ -1416,66 +1525,24 @@ end
 ]=],
   ["lower.lua"] = [=[
 local farm = dofile("/home/ore_farm/common.lua")
-local computer = require("computer")
 local config = farm.config
 local mode, host = ...
 local chargePath = "/home/ore_farm/lower-charge-distance"
 
-local function steps(value)
-  return value and value:match("^%s*%d+%s*$") and tonumber(value)
-end
-
 if mode == "charge" then
-  io.write("Сколько блоков ехать налево от парковки до позиции зарядки? ")
-  local input = io.read("*l")
-  if not input or not input:find("%S") then return end
-  local distance = steps(input)
-  assert(distance and distance > 0 and distance < math.huge, "Введи целое положительное число блоков")
-  local file = assert(io.open(chargePath, "w"))
-  assert(file:write(input, "\n"))
-  assert(file:flush())
-  file:close()
-  print(("Сохранено: налево от парковки, %s блоков. Порог зарядки — ниже 30%%."):format(tostring(distance)))
+  farm.chargeSettings(chargePath, true, false)
   return
 end
 
 assert(mode == "observe" or mode == "once" or mode == "run",
   "Режимы: charge | observe|once|run АДРЕС_МОДЕМА_ПК")
-local distance
-if mode ~= "observe" then
-  local file = io.open(chargePath, "r")
-  if file then
-    distance = steps(file:read("*l"))
-    file:close()
-    assert(distance and distance > 0 and distance < math.huge, "Настрой расстояние через lower.lua charge")
-  end
-end
+local distance = mode ~= "observe" and farm.chargeSettings(chargePath, false, false) or nil
 local scan = farm.client(host)
 local machine = farm.robot()
 local robot, up = machine.robot, machine.sides.up
 local air = "minecraft:air"
 
-local function rechargeIfLow()
-  if not distance then return end
-  local capacity = computer.maxEnergy()
-  if computer.energy() >= capacity * 0.30 then return end
-
-  print(("Заряд ниже 30%%. Еду к заряднику: %s блоков налево от парковки."):format(tostring(distance)))
-  machine.toCharger(distance)
-  local best = computer.energy()
-  local progressAt = computer.uptime()
-  while computer.energy() < capacity * 0.95 do
-    os.sleep(2)
-    local energy = computer.energy()
-    if energy > best then
-      best, progressAt = energy, computer.uptime()
-    end
-    assert(computer.uptime() - progressAt < 60,
-      "Заряд не растёт. Робот у зарядника, проверь питание и расстояние")
-  end
-  machine.home()
-  print("Робот зарядился и вернулся на парковку")
-end
+local rechargeIfLow = farm.recharger(machine, distance, "/home/ore_farm/lower-charge.log")
 
 -- Блоки, поставленные ранней версией, можно снять, но они больше не используются как опоры.
 local managed = {{name = "minecraft:iron_block"}, {name = "minecraft:gold_block"}}
@@ -1585,6 +1652,7 @@ repeat
     service(cell)
     os.sleep(0.1)
   end
+  rechargeIfLow()
   machine.home()
   rechargeIfLow()
   if mode == "run" then os.sleep(3) end

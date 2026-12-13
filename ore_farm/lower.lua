@@ -1,64 +1,22 @@
 local farm = dofile("/home/ore_farm/common.lua")
-local computer = require("computer")
 local config = farm.config
 local mode, host = ...
 local chargePath = "/home/ore_farm/lower-charge-distance"
 
-local function steps(value)
-  return value and value:match("^%s*%d+%s*$") and tonumber(value)
-end
-
 if mode == "charge" then
-  io.write("Сколько блоков ехать налево от парковки до позиции зарядки? ")
-  local input = io.read("*l")
-  if not input or not input:find("%S") then return end
-  local distance = steps(input)
-  assert(distance and distance > 0 and distance < math.huge, "Введи целое положительное число блоков")
-  local file = assert(io.open(chargePath, "w"))
-  assert(file:write(input, "\n"))
-  assert(file:flush())
-  file:close()
-  print(("Сохранено: налево от парковки, %s блоков. Порог зарядки — ниже 30%%."):format(tostring(distance)))
+  farm.chargeSettings(chargePath, true, false)
   return
 end
 
 assert(mode == "observe" or mode == "once" or mode == "run",
   "Режимы: charge | observe|once|run АДРЕС_МОДЕМА_ПК")
-local distance
-if mode ~= "observe" then
-  local file = io.open(chargePath, "r")
-  if file then
-    distance = steps(file:read("*l"))
-    file:close()
-    assert(distance and distance > 0 and distance < math.huge, "Настрой расстояние через lower.lua charge")
-  end
-end
+local distance = mode ~= "observe" and farm.chargeSettings(chargePath, false, false) or nil
 local scan = farm.client(host)
 local machine = farm.robot()
 local robot, up = machine.robot, machine.sides.up
 local air = "minecraft:air"
 
-local function rechargeIfLow()
-  if not distance then return end
-  local capacity = computer.maxEnergy()
-  if computer.energy() >= capacity * 0.30 then return end
-
-  print(("Заряд ниже 30%%. Еду к заряднику: %s блоков налево от парковки."):format(tostring(distance)))
-  machine.toCharger(distance)
-  local best = computer.energy()
-  local progressAt = computer.uptime()
-  while computer.energy() < capacity * 0.95 do
-    os.sleep(2)
-    local energy = computer.energy()
-    if energy > best then
-      best, progressAt = energy, computer.uptime()
-    end
-    assert(computer.uptime() - progressAt < 60,
-      "Заряд не растёт. Робот у зарядника, проверь питание и расстояние")
-  end
-  machine.home()
-  print("Робот зарядился и вернулся на парковку")
-end
+local rechargeIfLow = farm.recharger(machine, distance, "/home/ore_farm/lower-charge.log")
 
 -- Блоки, поставленные ранней версией, можно снять, но они больше не используются как опоры.
 local managed = {{name = "minecraft:iron_block"}, {name = "minecraft:gold_block"}}
@@ -168,6 +126,7 @@ repeat
     service(cell)
     os.sleep(0.1)
   end
+  rechargeIfLow()
   machine.home()
   rechargeIfLow()
   if mode == "run" then os.sleep(3) end

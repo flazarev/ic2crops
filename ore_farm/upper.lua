@@ -2,14 +2,22 @@ local farm = dofile("/home/ore_farm/common.lua")
 local config = farm.config
 local mode, host, stageArg = ...
 local stage = stageArg and tonumber(stageArg)
+local chargePath = "/home/ore_farm/upper-charge-distance"
 mode = mode or "select"
+if mode == "charge" then
+  farm.chargeSettings(chargePath, true, true)
+  return
+end
 assert(mode == "select" or mode == "check" or mode == "observe" or mode == "once" or mode == "run",
-  "Режимы: select | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
+  "Режимы: select | charge | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
 
 local machine = farm.robot()
 local robot, sides, inventory = machine.robot, machine.sides, machine.inventory
 local down = sides.down
 local air, farmland, tallGrass = "minecraft:air", "minecraft:farmland", "minecraft:tallgrass"
+local working = mode == "run" or mode == "once" or mode == "observe"
+local distance = working and farm.chargeSettings(chargePath, false, true) or nil
+local rechargeIfLow = farm.recharger(machine, distance, "/home/ore_farm/upper-charge.log")
 
 local function strong(crop)
   return farm.goodGenes(crop.gr, crop.ga, crop.re)
@@ -35,6 +43,7 @@ if mode ~= "observe" and mode ~= "check" then
     state.queue, state.active = nil, nil
   end
   state.nextJob = state.nextJob or 0
+  if state.target then rechargeIfLow() end
   storage.check()
 end
 
@@ -83,7 +92,10 @@ end
 local scan = farm.client(host)
 if mode == "observe" or mode == "check" then
   for _, cell in ipairs(config.route) do
-    if mode == "observe" then machine.go(cell) end
+    if mode == "observe" then
+      rechargeIfLow()
+      machine.go(cell)
+    end
     local crop, reason = scan(cell)
     local block = mode == "observe" and machine.block(down)
     if crop then print(cell, block or "", crop.id, crop.size, crop.gr, crop.ga, crop.re, crop.weedEx or "?")
@@ -240,6 +252,7 @@ local function harvestStage(id)
 end
 
 local function clearWeed(cell)
+  rechargeIfLow()
   local stickSlot = sticks(2, cell)
   machine.go(cell)
   for _ = 1, 3 do
@@ -264,6 +277,7 @@ end
 
 local function cut(cell, expected, keep, result, discardReason)
   if expected.id == "weed" then return clearWeed(cell) and 0 or nil end
+  rechargeIfLow()
   if not storage.harvestSpace() then storage.flush() end
   assert(storage.harvestSpace(), "Для снятия растения нужны два свободных слота робота")
   if keep and looseSeedRisk then
@@ -299,6 +313,7 @@ local function cut(cell, expected, keep, result, discardReason)
   local verified = restored and after and (not same(after, crop) or after.size < crop.size)
   local collected = 0
   if verified and keep then
+    rechargeIfLow()
     collected = storage.collect(crop, result)
     vacuumDirty, looseSeedRisk = false, false
   else
@@ -321,6 +336,7 @@ end
 
 local warnedMissing
 local function maintainBeds()
+  rechargeIfLow()
   local beds = snapshot()
   local missing = 0
   for cell = 1, #config.cells do
@@ -366,6 +382,7 @@ end
 local function plant(cell, previous, slot, packet, held)
   local suitableParent = protectedCrop(previous)
   if suitableParent and previous.size < harvestStage(previous.id) then return false end
+  rechargeIfLow()
   if previous.id ~= "" then
     if cut(cell, previous, suitableParent) == nil then return false end
   end
@@ -533,6 +550,7 @@ end
 
 repeat
   pass()
+  rechargeIfLow()
   if vacuumDirty then
     storage.collect()
     vacuumDirty, looseSeedRisk = false, false
