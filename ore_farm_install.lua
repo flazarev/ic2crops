@@ -521,6 +521,7 @@ if not ok then error(failure, 0) end
 local farm = dofile("/home/ore_farm/common.lua")
 local config = farm.config
 local mode, host, stageArg = ...
+local stage = stageArg and tonumber(stageArg)
 mode = mode or "select"
 assert(mode == "select" or mode == "check" or mode == "observe" or mode == "once" or mode == "run",
   "Режимы: select | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
@@ -702,22 +703,20 @@ local function restore(cell, stickSlot)
   end
   if config.cells[cell] == "C" then
     if rebuilt then pendingSecond[cell] = true end
-    local crop, reason
-    for attempt = 1, 4 do
-      crop, reason = scan(cell)
-      if crop or reason ~= "missing" or attempt == 4 then break end
-      os.sleep(0.5)
-    end
-    if not crop then return nil, tostring(reason) end
-    if crop.id == "" then
-      -- На уже двойной пустой жёрдочке IC2 не расходует ещё одну.
+    if pendingSecond[cell] then
+      -- Вторая жёрдочка ставится сразу, даже пока адаптер перепривязывает первую.
       local count = robot.count(stickSlot)
       local _, failure = use(stickSlot)
-      if pendingSecond[cell] and robot.count(stickSlot) == count then
+      if robot.count(stickSlot) == count then
+        local crop = scan(cell)
+        if crop and crop.id ~= "" and crop.id ~= "weed" then
+          pendingSecond[cell] = nil
+          return true
+        end
         return nil, "вторая жёрдочка не поставлена: " .. tostring(failure)
       end
+      pendingSecond[cell] = nil
     end
-    pendingSecond[cell] = nil
   end
   return true
 end
@@ -789,6 +788,10 @@ local function cut(cell, expected, keep, result, discardReason)
     return
   end
   if not crop or not same(crop, expected) or crop.size < expected.size then return end
+  if crop.id == state.target.id and strong(crop) and crop.size < (stage or config.targets[crop.id].stage) then
+    print(("Клетка %d: оставляю подходящий росток %s до зрелости"):format(cell, crop.id))
+    return
+  end
   local revoked = scan(cell, "revoke")
   if not revoked or not same(revoked, crop) or revoked.size < expected.size then return end
   if not robot.swingDown(down) then return end
@@ -796,7 +799,14 @@ local function cut(cell, expected, keep, result, discardReason)
   if config.cells[cell] == "C" then pendingSecond[cell] = true end
   local restored = repair(cell, stickSlot)
   local after = scan(cell)
-  local verified = restored and after and not same(after, crop)
+  if restored and keep and not after then
+    for _ = 1, 3 do
+      os.sleep(0.35)
+      after = scan(cell)
+      if after then break end
+    end
+  end
+  local verified = restored and after and (not same(after, crop) or after.size < crop.size)
   local collected = 0
   if verified and keep then
     collected = storage.collect(crop, result)
@@ -911,7 +921,7 @@ storage.compact()
 storage.refillSticks()
 sticks(3)
 
-local stage = stageArg and tonumber(stageArg)
+print("Рабочая культура: " .. state.target.id)
 assert(not stageArg or (stage and stage % 1 == 0 and stage >= 2
   and stage <= config.targets[state.target.id].stage), "Недопустимая стадия сбора для выбранной культуры")
 assert(not stage or not config.targets[state.target.id].blocks
