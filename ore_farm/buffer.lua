@@ -297,6 +297,9 @@ return function(machine, config, isHoe)
       local slots = byBatch[batch]
       local count = storeSeeds(slots, batch, batch.job)
       for _, slot in ipairs(slots) do pending[slot] = nil end
+      if count > 0 then
+        print(("В сундук: %s %d/%d/%d, семян=%d"):format(batch.id, batch.gr, batch.ga, batch.re, count))
+      end
       if batch.job then resultCount = resultCount + count end
     end
     local waste = {}
