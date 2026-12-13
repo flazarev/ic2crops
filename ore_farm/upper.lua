@@ -253,7 +253,7 @@ local function clearWeed(cell)
   return false
 end
 
-local function cut(cell, expected, keep, result)
+local function cut(cell, expected, keep, result, discardReason)
   if expected.id == "weed" then return clearWeed(cell) and 0 or nil end
   if not storage.harvestSpace() then storage.flush() end
   assert(storage.harvestSpace(), "Для снятия растения нужны два свободных слота робота")
@@ -284,7 +284,9 @@ local function cut(cell, expected, keep, result)
   else
     looseSeedRisk = true
   end
-  local action = (not verified or not keep) and "отбраковка" or result and "результат" or "буфер"
+  local action = not verified and "сбор не подтверждён"
+    or not keep and ("отбраковка: " .. (discardReason or "замена родителя"))
+    or result and "результат" or "буфер"
   record(cell, crop, action .. (keep and " семян=" .. collected or ""))
   return collected
 end
@@ -342,8 +344,10 @@ local function choose(accept)
 end
 
 local function plant(cell, previous, slot, packet, held)
+  local suitableParent = previous.id == state.target.id and strong(previous)
+  if suitableParent and previous.size < config.targets[previous.id].stage then return false end
   if previous.id ~= "" then
-    if cut(cell, previous, false) == nil then return false end
+    if cut(cell, previous, suitableParent) == nil then return false end
   end
   if held and storage.pendingSeeds()[slot] ~= packet then return false end
   local itemSlot = held and slot or storage.take(slot, packet)
@@ -427,14 +431,6 @@ local function startCulture(beds)
   end
 end
 
-local function needsParentSeed(beds, seed)
-  for _, cell in ipairs(config.parents) do
-    local parent = beds[cell]
-    if cell ~= config.center and (parent.id ~= seed.id or improves(seed, parent)) then return true end
-  end
-  return false
-end
-
 local warnedParents
 local function pass()
   for _, packet in pairs(state.packets) do
@@ -488,8 +484,8 @@ local function pass()
       local target = config.targets[crop.id]
       if reject or (target and crop.size >= (stage or target.stage)) then
         local result = active and state.started and perfect(crop) and state.target.job or nil
-        local keep = result or (not reject and (not state.started or needsParentSeed(beds, crop)))
-        local collected = cut(cell, crop, keep, result)
+        local reason = not active and ("выбрано " .. state.target.id) or "гены вне порога 29/29/2"
+        local collected = cut(cell, crop, not reject, result, reject and reason or nil)
         if result and collected and collected > 0 and storage.flush() > 0 then
           finishCulture()
           return
