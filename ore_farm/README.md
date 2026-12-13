@@ -13,12 +13,13 @@
 | `cyprium` | `oreCopper` или `blockCopper` для 3 → 4 | 4 |
 | `stagnium` | `oreTin` или `blockTin` для 3 → 4 | 4 |
 | `plumbiscus` | `oreLead` или `blockLead` для 3 → 4 | 4 |
-| `redwheat` | Освещённость 5–10 включительно, включая пустую клетку при выборе мутации | 7 |
 | `shining` | В локальном IC2 нет проверки блока серебра в `canGrow` | 5 |
+| `hops` | Руда под пашней не требуется | 7 |
+| `coffee` | Руда под пашней не требуется | 5 |
 
-Для меди, олова и свинца программа использует подтверждённые в локальной сборке руды `IC2:blockOreCopper`, `IC2:blockOreTin` и `IC2:blockOreLead`. Для других руд и металлических блоков можно добавить их строковые ID в `config.lua` после проверки регистрации в Ore Dictionary. Для красной пшеницы подбери освещение и проверь его днём. Редстоуновый сигнал влияет на дроп красной пшеницы. Культура `eatingplant` имеет отдельную проверку лавы. Для неё требуется отдельная конструкция грядки. [Таблица культур IC2](https://ftb.fandom.com/wiki/Crop_Breeding_%28IndustrialCraft_2%29)
+Для меди, олова и свинца программа использует подтверждённые в локальной сборке руды `IC2:blockOreCopper`, `IC2:blockOreTin` и `IC2:blockOreLead`. Для других вариантов руд и металлических блоков можно добавить их строковые ID в `config.lua` после проверки регистрации в Ore Dictionary. [Таблица культур IC2](https://ftb.fandom.com/wiki/Crop_Breeding_%28IndustrialCraft_2%29)
 
-Источники внутри сборки: классы `TileEntityCrop`, `CropFerru`, `CropAurelia`, `CropCyprium`, `CropStagnium`, `CropPlumbiscus`, `CropRedWheat`, `CropShining` и `CropEating` в JAR IndustrialCraft 2, а также `OpenComputers.cfg` и вызовы `tecrop` из действующего `stickyreed.lua`.
+Источники внутри сборки: классы `TileEntityCrop`, `CropFerru`, `CropAurelia`, `CropCyprium`, `CropStagnium`, `CropPlumbiscus`, `CropShining`, `CropHops` и `CropCoffee` в JAR IndustrialCraft 2, а также `OpenComputers.cfg` и вызовы `tecrop` из `stickyreed.lua`.
 
 ## Как построить
 

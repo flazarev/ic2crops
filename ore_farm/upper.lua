@@ -50,10 +50,11 @@ if mode == "select" then
   table.sort(entries)
   for i, id in ipairs(entries) do
     local crop = available[id]
+    local name = config.targets[id].label .. " / " .. id
     if crop then
-      print(("%d. %s (лучший сейчас GR=%d GA=%d RE=%d)"):format(i, id, crop.gr, crop.ga, crop.re))
+      print(("%d. %s (лучший сейчас GR=%d GA=%d RE=%d)"):format(i, name, crop.gr, crop.ga, crop.re))
     else
-      print(("%d. %s (ждём подходящее семя)"):format(i, id))
+      print(("%d. %s (ждём подходящее семя)"):format(i, name))
     end
   end
   if state.target then print("Текущая культура: " .. state.target.id) end
@@ -63,6 +64,11 @@ if mode == "select" then
   local name = input:match("^%s*(%S+)%s*$")
   assert(name, "Укажи одну культуру из списка")
   local id = name:match("^%d+$") and entries[tonumber(name)] or farm.cropName(name)
+  if not config.targets[id] then
+    for candidate, crop in pairs(config.targets) do
+      if crop.label == name then id = candidate; break end
+    end
+  end
   assert(id and config.targets[id] and id ~= config.starter, "Укажи имя или номер из списка")
   if not state.target or state.target.id ~= id then
     state.nextJob = state.nextJob + 1

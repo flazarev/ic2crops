@@ -2,7 +2,7 @@ local files = {
   ["config.lua"] = [=[
 return {
   port = 19733,
-  protocol = "ic2-ore-farm-v3",
+  protocol = "ic2-ore-farm-v4",
   approvalLifetime = 90,
   mapFile = "/home/ore_farm/beds.map",
   cells = {"P", "C", "P", "C", "P", "C", "P", "C", "P"},
@@ -16,20 +16,14 @@ return {
   starter = "stickreed",
   trowel = "IC2:itemWeedingTrowel",
   targets = {
-    ferru = {stage = 4, blocks = {"minecraft:iron_ore", "minecraft:iron_block"}},
-    aurelia = {stage = 5, blocks = {"minecraft:gold_ore", "minecraft:gold_block"}},
-    cyprium = {stage = 4, blocks = {"IC2:blockOreCopper"}},
-    stagnium = {stage = 4, blocks = {"IC2:blockOreTin"}},
-    plumbiscus = {stage = 4, blocks = {"IC2:blockOreLead"}},
-    redwheat = {stage = 7},
-    shining = {stage = 5},
-    reed = {stage = 3}, stickreed = {stage = 4}, wheat = {stage = 7},
-    pumpkin = {stage = 4}, melon = {stage = 4}, carrots = {stage = 3}, potato = {stage = 4},
-    dandelion = {stage = 4}, rose = {stage = 4}, blackthorn = {stage = 4},
-    tulip = {stage = 4}, cyazint = {stage = 4},
-    netherwart = {stage = 3}, terrawart = {stage = 3}, venomilia = {stage = 6},
-    brownmushroom = {stage = 3}, redmushroom = {stage = 3},
-    cocoa = {stage = 4}, coffee = {stage = 5}, hops = {stage = 7}, eatingplant = {stage = 4},
+    ferru = {label = "железо", stage = 4, blocks = {"minecraft:iron_ore", "minecraft:iron_block"}},
+    aurelia = {label = "золото", stage = 5, blocks = {"minecraft:gold_ore", "minecraft:gold_block"}},
+    cyprium = {label = "медь", stage = 4, blocks = {"IC2:blockOreCopper"}},
+    stagnium = {label = "олово", stage = 4, blocks = {"IC2:blockOreTin"}},
+    plumbiscus = {label = "свинец", stage = 4, blocks = {"IC2:blockOreLead"}},
+    shining = {label = "серебро", stage = 5},
+    coffee = {label = "кофе", stage = 5},
+    hops = {label = "хмель", stage = 7},
   },
 }
 ]=],
@@ -51,6 +45,16 @@ end
 
 function farm.goodGenes(gr, ga, re)
   return gr >= 29 and ga >= 29 and re <= 2
+end
+
+function farm.packGenes(gr, ga, re, size)
+  return ("%d:%d:%d:%d"):format(gr, ga, re, size)
+end
+
+function farm.unpackGenes(packet)
+  if type(packet) ~= "string" or #packet > 48 then return end
+  local gr, ga, re, size = packet:match("^(%-?%d+):(%-?%d+):(%-?%d+):(%-?%d+)$")
+  return tonumber(gr), tonumber(ga), tonumber(re), tonumber(size)
 end
 
 function farm.position(cell)
@@ -97,20 +101,20 @@ function farm.client(host)
       local token = session .. ":" .. sequence
       if crop then
         assert(modem.send(host, config.port, config.protocol, token, cell,
-          action, crop.id, crop.gr, crop.ga, crop.re, crop.size))
+          action, crop.id, farm.packGenes(crop.gr, crop.ga, crop.re, crop.size)))
       else
         assert(modem.send(host, config.port, config.protocol, token, cell, action or "read"))
       end
       local deadline = computer.uptime() + 3
       while computer.uptime() < deadline do
-        local signal, dst, src, port, _, tag, reply, index, state, id, gr, ga, re, size, approved, weedEx =
+        local signal, dst, src, port, _, tag, reply, index, state, id, genes, approved, weedEx =
           event.pull(math.max(0, deadline - computer.uptime()))
         if signal == "interrupted" then error("Остановлено", 0) end
         if signal == "modem_message" and dst == modem.address and src == host
           and port == config.port and tag == config.protocol and reply == token and index == cell then
           if state ~= "ok" then return nil, state end
-          if type(id) == "string" and type(gr) == "number" and type(ga) == "number"
-            and type(re) == "number" and type(size) == "number" then
+          local gr, ga, re, size = farm.unpackGenes(genes)
+          if type(id) == "string" and size ~= nil then
             return {id = farm.cropName(id), gr = gr, ga = ga, re = re, size = size,
               approved = approved == true, weedEx = weedEx}
           end
@@ -447,8 +451,7 @@ local function serve()
     end
     timeout = math.max(0.1, nextDose - computer.uptime())
   end
-  local signal, dst, src, port, _, tag, token, cell, action, expectedId, expectedGr, expectedGa,
-    expectedRe, expectedSize = event.pull(timeout)
+  local signal, dst, src, port, _, tag, token, cell, action, expectedId, expectedGenes = event.pull(timeout)
   if signal == "interrupted" then return end
   if modem and signal == "modem_message" and dst == modem.address and port == config.port
     and tag == config.protocol and type(token) == "string" and #token <= 80 then
@@ -467,6 +470,7 @@ local function serve()
     if action == "revoke" then
       approved, approvals[cell] = nil, nil
     elseif action == "approve" then
+      local expectedGr, expectedGa, expectedRe, expectedSize = farm.unpackGenes(expectedGenes)
       local target = name and config.targets[name]
       if target and target.blocks and name == expectedId and gr == expectedGr
         and ga == expectedGa and re == expectedRe and type(expectedSize) == "number"
@@ -477,7 +481,12 @@ local function serve()
       end
     end
     if approved then approved.size = size end
-    modem.send(src, port, config.protocol, token, cell, status, id, gr, ga, re, size, approved ~= nil, ex)
+    if status == "ok" then
+      modem.send(src, port, config.protocol, token, cell, status, id,
+        farm.packGenes(gr, ga, re, size), approved ~= nil, ex)
+    else
+      modem.send(src, port, config.protocol, token, cell, status)
+    end
    end
   end
  end
@@ -540,10 +549,11 @@ if mode == "select" then
   table.sort(entries)
   for i, id in ipairs(entries) do
     local crop = available[id]
+    local name = config.targets[id].label .. " / " .. id
     if crop then
-      print(("%d. %s (лучший сейчас GR=%d GA=%d RE=%d)"):format(i, id, crop.gr, crop.ga, crop.re))
+      print(("%d. %s (лучший сейчас GR=%d GA=%d RE=%d)"):format(i, name, crop.gr, crop.ga, crop.re))
     else
-      print(("%d. %s (ждём подходящее семя)"):format(i, id))
+      print(("%d. %s (ждём подходящее семя)"):format(i, name))
     end
   end
   if state.target then print("Текущая культура: " .. state.target.id) end
@@ -553,6 +563,11 @@ if mode == "select" then
   local name = input:match("^%s*(%S+)%s*$")
   assert(name, "Укажи одну культуру из списка")
   local id = name:match("^%d+$") and entries[tonumber(name)] or farm.cropName(name)
+  if not config.targets[id] then
+    for candidate, crop in pairs(config.targets) do
+      if crop.label == name then id = candidate; break end
+    end
+  end
   assert(id and config.targets[id] and id ~= config.starter, "Укажи имя или номер из списка")
   if not state.target or state.target.id ~= id then
     state.nextJob = state.nextJob + 1

@@ -17,6 +17,16 @@ function farm.goodGenes(gr, ga, re)
   return gr >= 29 and ga >= 29 and re <= 2
 end
 
+function farm.packGenes(gr, ga, re, size)
+  return ("%d:%d:%d:%d"):format(gr, ga, re, size)
+end
+
+function farm.unpackGenes(packet)
+  if type(packet) ~= "string" or #packet > 48 then return end
+  local gr, ga, re, size = packet:match("^(%-?%d+):(%-?%d+):(%-?%d+):(%-?%d+)$")
+  return tonumber(gr), tonumber(ga), tonumber(re), tonumber(size)
+end
+
 function farm.position(cell)
   return math.floor((cell - 1) / 3) + 1, (cell - 1) % 3 + 1
 end
@@ -61,20 +71,20 @@ function farm.client(host)
       local token = session .. ":" .. sequence
       if crop then
         assert(modem.send(host, config.port, config.protocol, token, cell,
-          action, crop.id, crop.gr, crop.ga, crop.re, crop.size))
+          action, crop.id, farm.packGenes(crop.gr, crop.ga, crop.re, crop.size)))
       else
         assert(modem.send(host, config.port, config.protocol, token, cell, action or "read"))
       end
       local deadline = computer.uptime() + 3
       while computer.uptime() < deadline do
-        local signal, dst, src, port, _, tag, reply, index, state, id, gr, ga, re, size, approved, weedEx =
+        local signal, dst, src, port, _, tag, reply, index, state, id, genes, approved, weedEx =
           event.pull(math.max(0, deadline - computer.uptime()))
         if signal == "interrupted" then error("Остановлено", 0) end
         if signal == "modem_message" and dst == modem.address and src == host
           and port == config.port and tag == config.protocol and reply == token and index == cell then
           if state ~= "ok" then return nil, state end
-          if type(id) == "string" and type(gr) == "number" and type(ga) == "number"
-            and type(re) == "number" and type(size) == "number" then
+          local gr, ga, re, size = farm.unpackGenes(genes)
+          if type(id) == "string" and size ~= nil then
             return {id = farm.cropName(id), gr = gr, ga = ga, re = re, size = size,
               approved = approved == true, weedEx = weedEx}
           end

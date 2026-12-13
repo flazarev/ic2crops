@@ -231,8 +231,7 @@ local function serve()
     end
     timeout = math.max(0.1, nextDose - computer.uptime())
   end
-  local signal, dst, src, port, _, tag, token, cell, action, expectedId, expectedGr, expectedGa,
-    expectedRe, expectedSize = event.pull(timeout)
+  local signal, dst, src, port, _, tag, token, cell, action, expectedId, expectedGenes = event.pull(timeout)
   if signal == "interrupted" then return end
   if modem and signal == "modem_message" and dst == modem.address and port == config.port
     and tag == config.protocol and type(token) == "string" and #token <= 80 then
@@ -251,6 +250,7 @@ local function serve()
     if action == "revoke" then
       approved, approvals[cell] = nil, nil
     elseif action == "approve" then
+      local expectedGr, expectedGa, expectedRe, expectedSize = farm.unpackGenes(expectedGenes)
       local target = name and config.targets[name]
       if target and target.blocks and name == expectedId and gr == expectedGr
         and ga == expectedGa and re == expectedRe and type(expectedSize) == "number"
@@ -261,7 +261,12 @@ local function serve()
       end
     end
     if approved then approved.size = size end
-    modem.send(src, port, config.protocol, token, cell, status, id, gr, ga, re, size, approved ~= nil, ex)
+    if status == "ok" then
+      modem.send(src, port, config.protocol, token, cell, status, id,
+        farm.packGenes(gr, ga, re, size), approved ~= nil, ex)
+    else
+      modem.send(src, port, config.protocol, token, cell, status)
+    end
    end
   end
  end
