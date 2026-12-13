@@ -19,15 +19,9 @@ return {
   targets = {
     ferru = {label = "железо", stage = 4, blocks = {{name = "minecraft:iron_ore"}}},
     aurelia = {label = "золото", stage = 5, blocks = {{name = "minecraft:gold_ore"}}},
-    cyprium = {label = "медь", stage = 4, blocks = {
-      {name = "IC2:blockOreCopper"}, {name = "ThermalFoundation:Ore", damage = 0},
-    }},
-    stagnium = {label = "олово", stage = 4, blocks = {
-      {name = "IC2:blockOreTin"}, {name = "ThermalFoundation:Ore", damage = 1},
-    }},
-    plumbiscus = {label = "свинец", stage = 4, blocks = {
-      {name = "IC2:blockOreLead"}, {name = "ThermalFoundation:Ore", damage = 3},
-    }},
+    cyprium = {label = "медь", stage = 4, blocks = {{name = "IC2:blockOreCopper"}}},
+    stagnium = {label = "олово", stage = 4, blocks = {{name = "IC2:blockOreTin"}}},
+    plumbiscus = {label = "свинец", stage = 4, blocks = {{name = "IC2:blockOreLead"}}},
     shining = {label = "серебро", stage = 5, blocks = {{name = "ThermalFoundation:Ore", damage = 2}}},
     coffee = {label = "кофе", stage = 5},
     hops = {label = "хмель", stage = 7},

@@ -17,7 +17,7 @@
 | `hops` | Руда под пашней не требуется | 7 |
 | `coffee` | Руда под пашней не требуется | 5 |
 
-Для меди, олова и свинца программа использует руды `IC2:blockOreCopper`, `IC2:blockOreTin` и `IC2:blockOreLead`. Поддерживаются и соответствующие варианты `ThermalFoundation:Ore` с метаданными `0`, `1` и `3`. Серебро той же модификации имеет метаданные `2`. Метаданные проверяются и в инвентаре, и геолайзером после установки. [Таблица культур IC2](https://ftb.fandom.com/wiki/Crop_Breeding_%28IndustrialCraft_2%29)
+Для меди, олова и свинца подходят руды IC2 `IC2:blockOreCopper`, `IC2:blockOreTin` и `IC2:blockOreLead` соответственно. Из вариантов `ThermalFoundation:Ore` предусмотрена только серебряная руда с метаданными `2`. Метаданные проверяются и в инвентаре, и геолайзером после установки. [Таблица культур IC2](https://ftb.fandom.com/wiki/Crop_Breeding_%28IndustrialCraft_2%29)
 
 Источники внутри сборки: классы `TileEntityCrop`, `CropFerru`, `CropAurelia`, `CropCyprium`, `CropStagnium`, `CropPlumbiscus`, `CropShining`, `CropHops` и `CropCoffee` в JAR IndustrialCraft 2, а также `OpenComputers.cfg` и вызовы `tecrop` из `stickyreed.lua`.
 
