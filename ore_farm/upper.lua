@@ -366,7 +366,7 @@ local function maintainBeds()
         if clearWeed(cell) then beds[cell] = scan(cell) end
       elseif (pendingRepair[cell] or block == air or block == tallGrass or block == farmland)
         and repair(cell) then beds[cell] = scan(cell) end
-      if not beds[cell] or pendingRepair[cell] then return end
+      if not beds[cell] then return end
     end
   end
   return beds
@@ -409,12 +409,14 @@ local function plant(cell, previous, slot, packet, held)
   end
   local itemSlot = held and slot or storage.take(slot, packet)
   machine.go(cell)
-  for _ = 1, 3 do
+  for _ = 1, 4 do
     local current = scan(cell)
     if machine.block(down) ~= config.sticks then
       if not repair(cell) then break end
     elseif not current then
       -- Новый адрес tecrop может появиться с задержкой после восстановления жёрдочки.
+    elseif changed and same(current, previous) then
+      -- Адаптер может ещё отдавать предыдущего родителя, пока жёрдочка обновляется.
     elseif current.id ~= "" and current.id ~= "weed" then
       break
     elseif current.id == "weed" then
@@ -424,8 +426,8 @@ local function plant(cell, previous, slot, packet, held)
       use(itemSlot)
       if robot.count(itemSlot) == before - 1 then
         current = scan(cell)
-        for _ = 1, 2 do
-          if current then break end
+        for _ = 1, 3 do
+          if current and same(current, packet) then break end
           os.sleep(0.35)
           current = scan(cell)
         end
@@ -495,23 +497,47 @@ local function startCulture(beds)
   end
 end
 
+local cornerWaiting
 local function replaceCorner(beds)
-  -- Сначала заполняем пустые места и пересаживаем стартовых родителей.
-  for _, sameSpecies in ipairs({false, true}) do
+  local center = beds[config.center]
+  if center.id ~= state.target.id or center.size < 1 or not strong(center) then return false end
+  local _, available = choose(function(seed) return seed.id == state.target.id end)
+  if not available then
+    cornerWaiting = nil
+    return false
+  end
+  local blocked
+  for priority = 1, 3 do
     for _, cell in ipairs(config.parents) do
       local parent = beds[cell]
-      if cell ~= config.center and (parent.id == state.target.id) == sameSpecies
-        and (not protectedCrop(parent) or parent.size >= harvestStage(parent.id)) then
+      local rank = (parent.id == "" or parent.id == "weed") and 1 or parent.id ~= state.target.id and 2 or 3
+      if cell ~= config.center and rank == priority then
         local slot, packet, held = choose(function(seed)
-          return seed.id == state.target.id and (not sameSpecies or improves(seed, parent))
+          return seed.id == state.target.id and (rank < 3 or improves(seed, parent))
         end)
         if slot then
-          local planted, changed = plant(cell, parent, slot, packet, held)
-          if planted or changed then return end
+          if pendingRepair[cell] then
+            blocked = blocked or ("жду восстановления клетки " .. cell)
+          elseif protectedCrop(parent) and parent.size < harvestStage(parent.id) then
+            blocked = blocked or ("родитель в клетке " .. cell .. " ещё дозревает")
+          else
+            print(("Замена родителя в клетке %d: %s %d/%d/%d")
+              :format(cell, packet.id, packet.gr, packet.ga, packet.re))
+            local planted, changed = plant(cell, parent, slot, packet, held)
+            cornerWaiting = nil
+            if planted or changed then return true end
+            blocked = blocked or ("не удалось подтвердить замену в клетке " .. cell)
+          end
         end
       end
     end
   end
+  local reason = blocked or "у угловых родителей уже не хуже гены"
+  if reason ~= cornerWaiting then
+    print("Семя остаётся в буфере: " .. reason)
+    cornerWaiting = reason
+  end
+  return false
 end
 
 local warnedParents
@@ -532,6 +558,11 @@ local function pass()
   local beds = maintainBeds()
   if not beds then return end
   if startCulture(beds) then
+    beds = maintainBeds()
+    if not beds then return end
+  end
+  local replaced = state.started and replaceCorner(beds)
+  if replaced then
     beds = maintainBeds()
     if not beds then return end
   end
@@ -585,7 +616,7 @@ local function pass()
   beds = maintainBeds()
   if not beds then return end
   if not state.started then startCulture(beds) end
-  if state.started then
+  if state.started and not replaced then
     replaceCorner(beds)
   end
 end
