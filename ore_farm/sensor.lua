@@ -117,9 +117,9 @@ if mode == "import" then
   return
 end
 
-assert(mode == "list" or mode == "serve" or mode == "feed",
-  "Режимы: bind, import, list, serve [СТОРОНА [АДРЕС_REDSTONE]], feed [СТОРОНА [АДРЕС_REDSTONE]]")
-local addresses = mode ~= "feed" and assert(loadMap(), "Сначала запусти sensor.lua bind") or nil
+assert(mode == "list" or mode == "serve" or mode == "feed" or mode == "pulse",
+  "Режимы: bind, import, list, serve|feed|pulse [СТОРОНА [АДРЕС_REDSTONE]]")
+local addresses = (mode == "list" or mode == "serve") and assert(loadMap(), "Сначала запусти sensor.lua bind") or nil
 
 local function repairAddress(live)
   local assigned, missing = {}, nil
@@ -181,20 +181,40 @@ if mode == "serve" then
   modem.open(config.port)
   print("Адрес модема для роботов: " .. modem.address)
 end
-if mode == "feed" and not sideArg then sideArg = "back" end
-if sideArg then
-  redstoneSide = require("sides")[sideArg:lower()]
+local sideName = sideArg and sideArg:lower() or "back"
+assert(sideName ~= "off" or mode == "serve", "Выключение выхода через off доступно в режиме serve")
+if sideName ~= "off" then
+  redstoneSide = require("sides")[sideName]
   assert(type(redstoneSide) == "number", "Укажи сторону выхода Weed-EX, например back")
   local address
   if redstoneArg then
     address = assert(component.get(redstoneArg, "redstone"))
   else
     local outputs = component.list("redstone", true)
-    address = assert(outputs(), "Для подачи Weed-EX нужен redstone")
-    assert(not outputs(), "Укажи адрес нужного компонента redstone")
+    address = outputs()
+    if outputs() then
+      if sideArg or mode ~= "serve" then error("Укажи адрес нужного компонента redstone", 0) end
+      print("Weed-EX: найдено несколько компонентов redstone. Запусти serve СТОРОНА АДРЕС.")
+      address = nil
+    elseif not address then
+      assert(not sideArg and mode == "serve", "Для подачи Weed-EX нужен компонент redstone")
+      print("Weed-EX: ПК не видит компонент redstone.")
+    end
   end
-  redstone = component.proxy(address)
+  if address then
+    redstone = component.proxy(address)
+    redstone.setOutput(redstoneSide, 0)
+    print(("Weed-EX: выход %s, компонент %s"):format(sideName, address))
+  end
+end
+
+if mode == "pulse" then
+  print(("Проверка сигнала: %s = 15 на три секунды"):format(sideName))
+  redstone.setOutput(redstoneSide, 15)
+  local ok, reason = pcall(os.sleep, 3)
   redstone.setOutput(redstoneSide, 0)
+  if not ok then error(reason, 0) end
+  return
 end
 
 local output = 0
@@ -212,8 +232,8 @@ local function weedEx()
     end
   end
   local target = needed and 15 or 0
+  if redstone.getOutput(redstoneSide) ~= target then redstone.setOutput(redstoneSide, target) end
   if target ~= output then
-    redstone.setOutput(redstoneSide, target)
     output = target
     print(needed and "Подача Weed-EX включена" or "Подача Weed-EX выключена")
   end

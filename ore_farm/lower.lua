@@ -65,7 +65,7 @@ for _, target in pairs(config.targets) do
   for _, block in ipairs(target.blocks or {}) do managed[block] = true end
 end
 
-local lastMessage = {}
+local lastMessage, knownBlocks = {}, {}
 local function report(cell, message)
   if lastMessage[cell] ~= message then
     print(("%d: %s"):format(cell, message))
@@ -94,15 +94,7 @@ local function service(cell)
   if sampled.size < 1 or not target or not target.blocks then return end
   if not sampled.approved then return end
 
-  machine.go(cell)
-  local block = machine.block(up)
-  if accepted(block, target) then
-    lastMessage[cell] = nil
-    return
-  end
-  if block ~= air and not managed[block] then
-    return report(cell, "пропускаю неизвестный опорный блок " .. block)
-  end
+  if accepted(knownBlocks[cell], target) then return end
   local wanted
   for _, choice in ipairs(target.blocks) do
     if machine.selectItem(choice) then
@@ -111,6 +103,17 @@ local function service(cell)
     end
   end
   if not wanted then return report(cell, "нет в инвентаре " .. table.concat(target.blocks, " / ")) end
+
+  machine.go(cell)
+  local block = machine.block(up)
+  knownBlocks[cell] = block
+  if accepted(block, target) then
+    lastMessage[cell] = nil
+    return
+  end
+  if block ~= air and not managed[block] then
+    return report(cell, "пропускаю неизвестный опорный блок " .. block)
+  end
 
   if machine.block(up) ~= block then return report(cell, "блок сверху изменился") end
   local function stillApproved()
@@ -121,12 +124,14 @@ local function service(cell)
   if block ~= air then
     if not stillApproved() then return end
     robot.swingUp(up)
-    if machine.block(up) ~= air then return report(cell, "не удалось снять " .. block) end
+    knownBlocks[cell] = machine.block(up)
+    if knownBlocks[cell] ~= air then return report(cell, "не удалось снять " .. block) end
   end
   if not machine.selectItem(wanted) then return report(cell, "пропал блок " .. wanted) end
   if not stillApproved() then return end
   local placed, failure = robot.placeUp()
-  if machine.block(up) ~= wanted then
+  knownBlocks[cell] = machine.block(up)
+  if knownBlocks[cell] ~= wanted then
     return report(cell, "блок не установлен: " .. tostring(failure or placed))
   end
   report(cell, sampled.id .. " → " .. wanted)
