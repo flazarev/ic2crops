@@ -331,7 +331,7 @@ local function cut(cell, expected, keep, result, discardReason)
   end
   local action = not verified and "сбор не подтверждён"
     or not keep and ("отбраковка: " .. (discardReason or "замена родителя"))
-    or result and "результат" or "сбор"
+    or result and "результат" or "буфер"
   record(cell, crop, action .. (keep and " семян=" .. collected or ""))
   return collected
 end
@@ -499,37 +499,25 @@ local function startCulture(beds)
 end
 
 local cornerWaiting
-local function parentBeds()
-  local beds = {}
-  for _, cell in ipairs(config.parents) do beds[cell] = scan(cell) end
-  return beds
-end
-
 local function replaceCorner(beds)
   local center = beds[config.center]
-  if not center or center.id ~= state.target.id or center.size < 1 or not strong(center) then return false end
+  if center.id ~= state.target.id or center.size < 1 or not strong(center) then return false end
   local _, available = choose(function(seed) return seed.id == state.target.id end)
   if not available then
     cornerWaiting = nil
     return false
   end
-  local blocked, missing
-  for _, cell in ipairs(config.parents) do
-    if not beds[cell] then missing = true; break end
-  end
+  local blocked
   for priority = 1, 3 do
     for _, cell in ipairs(config.parents) do
       local parent = beds[cell]
-      local rank = parent and ((parent.id == "" or parent.id == "weed") and 1
-        or parent.id ~= state.target.id and 2 or 3)
+      local rank = (parent.id == "" or parent.id == "weed") and 1 or parent.id ~= state.target.id and 2 or 3
       if cell ~= config.center and rank == priority then
         local slot, packet, held = choose(function(seed)
           return seed.id == state.target.id and (rank < 3 or improves(seed, parent))
         end)
         if slot then
-          if missing and parent.id ~= "" then
-            blocked = blocked or "датчик одного из родителей пока недоступен"
-          elseif pendingRepair[cell] then
+          if pendingRepair[cell] then
             blocked = blocked or ("жду восстановления клетки " .. cell)
           elseif protectedCrop(parent) and parent.size < harvestStage(parent.id) then
             blocked = blocked or ("родитель в клетке " .. cell .. " ещё дозревает")
@@ -545,19 +533,11 @@ local function replaceCorner(beds)
       end
     end
   end
-  local reason = blocked or "нет угла, где это семя улучшит родителя без ухудшения других генов"
+  local reason = blocked or "у угловых родителей уже не хуже гены"
   if reason ~= cornerWaiting then
     print("Семя остаётся в буфере: " .. reason)
     cornerWaiting = reason
   end
-  return false
-end
-
-local function plantWorkingSeed()
-  if not choose(function(seed) return seed.id == state.target.id end) then return false end
-  local beds = parentBeds()
-  if state.started then return replaceCorner(beds) end
-  if beds[config.center] then startCulture(beds) end
   return false
 end
 
@@ -630,14 +610,16 @@ local function pass()
           finishCulture(crop)
           return
         end
-        if active and not result and collected and collected > 0 and not replaced then
-          replaced = plantWorkingSeed()
-        end
       end
     end
   end
 
-  if not replaced then plantWorkingSeed() end
+  beds = maintainBeds()
+  if not beds then return end
+  if not state.started then startCulture(beds) end
+  if state.started and not replaced then
+    replaceCorner(beds)
+  end
 end
 
 repeat
