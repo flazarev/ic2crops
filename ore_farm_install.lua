@@ -643,8 +643,8 @@ if mode == "charge" then
   farm.chargeSettings(chargePath, true, true)
   return
 end
-assert(mode == "select" or mode == "check" or mode == "observe" or mode == "once" or mode == "run",
-  "Режимы: select | charge | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
+assert(mode == "select" or mode == "starter" or mode == "check" or mode == "observe" or mode == "once" or mode == "run",
+  "Режимы: select | starter [ID] | charge | check|observe АДРЕС_ПК | once|run АДРЕС_ПК [СТАДИЯ_СБОРА]")
 
 local machine = farm.robot()
 local robot, sides, inventory = machine.robot, machine.sides, machine.inventory
@@ -653,12 +653,27 @@ local air, farmland, tallGrass = "minecraft:air", "minecraft:farmland", "minecra
 local working = mode == "run" or mode == "once" or mode == "observe"
 local distance = working and farm.chargeSettings(chargePath, false, true) or nil
 local rechargeIfLow = farm.recharger(machine, distance, "/home/ore_farm/upper-charge.log")
+local storage = dofile("/home/ore_farm/buffer.lua")(machine, config, farm.isHoe)
+local state = storage.state
+local starter = state.starter or config.starter
+
+if mode == "starter" then
+  if host then
+    starter = farm.cropName(host)
+    assert(starter == config.starter or config.targets[starter], "Укажи ID исходной культуры, например ferru или stickreed")
+    state.starter = starter
+    storage.save()
+  end
+  print("Исходный родитель: " .. starter)
+  return
+end
 
 local function strong(crop)
   return farm.goodGenes(crop.gr, crop.ga, crop.re)
 end
 
-local function rejection(crop)
+local function rejection(crop, cell)
+  if crop.id == starter and config.cells[cell] == "C" then return "исходный родитель (ID: " .. crop.id .. ")" end
   if not config.targets[crop.id] then return "вида нет в общем списке (ID: " .. crop.id .. ")" end
   if not strong(crop) then return "гены вне порога 29/29/2" end
 end
@@ -673,16 +688,16 @@ local function better(a, b)
   return a.order < b.order
 end
 
-local storage, state
 if mode ~= "observe" and mode ~= "check" then
-  storage = dofile("/home/ore_farm/buffer.lua")(machine, config, farm.isHoe)
-  state = storage.state
   if state.queue then
     state.target = state.queue[1]
     state.started = state.target and state.active == state.target.id and state.started or false
     state.queue, state.active = nil, nil
   end
   state.nextJob = state.nextJob or 0
+  if mode ~= "select" and state.target then
+    assert(state.target.id ~= starter, "Выбери культуру для селекции, отличную от исходного родителя (upper.lua select)")
+  end
   if state.target then rechargeIfLow() end
   storage.check()
 end
@@ -695,7 +710,7 @@ if mode == "select" then
     end
   end
   for id in pairs(config.targets) do
-    if id ~= config.starter then entries[#entries + 1] = id end
+    if id ~= starter then entries[#entries + 1] = id end
   end
   table.sort(entries)
   for i, id in ipairs(entries) do
@@ -719,7 +734,7 @@ if mode == "select" then
       if crop.label == name then id = candidate; break end
     end
   end
-  assert(id and config.targets[id] and id ~= config.starter, "Укажи имя или номер из списка")
+  assert(id and config.targets[id] and id ~= starter, "Укажи имя или номер из списка")
   if not state.target or state.target.id ~= id then
     state.nextJob = state.nextJob + 1
     state.target, state.started = {id = id, job = state.nextJob}, false
@@ -740,7 +755,7 @@ if mode == "observe" or mode == "check" then
     local block = mode == "observe" and machine.block(down)
     if crop then
       local decision = crop.id == "weed" and "сорняк" or crop.id == "" and "пусто"
-        or rejection(crop) or "оставить до зрелости"
+        or config.cells[cell] == "P" and "родитель" or rejection(crop, cell) or "оставить до зрелости"
       print(cell, block or "", crop.id, crop.size, crop.gr, crop.ga, crop.re, crop.weedEx or "?", decision)
     else print(cell, tostring(reason)) end
   end
@@ -884,8 +899,8 @@ end
 
 local vacuumDirty, looseSeedRisk = false, true
 
-local function protectedCrop(crop)
-  return rejection(crop) == nil
+local function protectedCrop(crop, cell)
+  return rejection(crop, cell) == nil
 end
 
 local function harvestStage(id)
@@ -935,14 +950,13 @@ local function cut(cell, expected, keep, result, discardReason)
     return
   end
   if not crop or not same(crop, expected) or crop.size < expected.size then return end
-  if protectedCrop(crop) and crop.size < harvestStage(crop.id) then
+  if protectedCrop(crop, cell) and crop.size < harvestStage(crop.id) then
     print(("Клетка %d: оставляю подходящий росток %s до зрелости"):format(cell, crop.id))
     return
   end
   local revoked = scan(cell, "revoke")
   if not revoked or not same(revoked, crop) or revoked.size < expected.size then return end
-  -- Решение о ранней отбраковке сверяем по общему списку, а не по рабочей культуре.
-  if discardReason and not rejection(revoked) then return end
+  if discardReason and not rejection(revoked, cell) then return end
   if not robot.swingDown(down) then return end
   vacuumDirty = true
   if config.cells[cell] == "C" then pendingSecond[cell] = true end
@@ -1025,7 +1039,7 @@ local function choose(accept)
 end
 
 local function plant(cell, previous, slot, packet, held)
-  local suitableParent = protectedCrop(previous)
+  local suitableParent = protectedCrop(previous, cell)
   if suitableParent and previous.size < harvestStage(previous.id) then return false end
   rechargeIfLow()
   local changed = false
@@ -1092,7 +1106,7 @@ storage.compact()
 storage.refillSticks()
 sticks(3)
 
-print("Рабочая культура: " .. state.target.id .. ". Отбор ростков по общему списку.")
+print("Рабочая культура: " .. state.target.id .. ". Исходный родитель: " .. starter .. ".")
 assert(not stageArg or (stage and stage % 1 == 0 and stage >= 2
   and stage <= config.targets[state.target.id].stage), "Недопустимая стадия сбора для выбранной культуры")
 assert(not stage or not config.targets[state.target.id].blocks
@@ -1154,7 +1168,7 @@ local function replaceCorner(beds)
         if slot then
           if pendingRepair[cell] then
             blocked = blocked or ("жду восстановления клетки " .. cell)
-          elseif protectedCrop(parent) and parent.size < harvestStage(parent.id) then
+          elseif protectedCrop(parent, cell) and parent.size < harvestStage(parent.id) then
             blocked = blocked or ("родитель в клетке " .. cell .. " ещё дозревает")
           else
             print(("Замена родителя в клетке %d: %s %d/%d/%d")
@@ -1220,7 +1234,7 @@ local function pass()
   for _, cell in ipairs(config.route) do
     local crop = beds[cell]
     local target = config.targets[crop.id]
-    if protectedCrop(crop) and crop.size >= 1
+    if protectedCrop(crop, cell) and crop.size >= 1
       and target.blocks and (config.cells[cell] == "P" or crop.size < harvestStage(crop.id)) then
       scan(cell, "approve", crop)
     end
@@ -1237,7 +1251,7 @@ local function pass()
     local crop = scan(cell)
     if crop and crop.id ~= "" and crop.id ~= "weed" and not pendingRepair[cell] then
       local active = state.target.id == crop.id
-      local reason = rejection(crop)
+      local reason = rejection(crop, cell)
       if reason or crop.size >= harvestStage(crop.id) then
         local result = active and isResult(crop) and state.target.job or nil
         local collected = cut(cell, crop, not reason, result, reason)
