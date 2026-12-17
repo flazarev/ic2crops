@@ -31,36 +31,58 @@ function farm.position(cell)
   return math.floor((cell - 1) / 3) + 1, (cell - 1) % 3 + 1
 end
 
-function farm.chargeSettings(path, edit, allowParking)
+local chargeDirections = {left = -1, right = 1, ["налево"] = -1, ["направо"] = 1,
+  ["влево"] = -1, ["вправо"] = 1}
+
+local function chargerSide(offset)
+  return offset > 0 and "направо" or "налево"
+end
+
+function farm.chargeSettings(path, edit, allowParking, allowSide)
   local function parse(input)
-    if not input or not input:match("^%s*%d+%s*$") then return end
-    local distance = tonumber(input)
-    if distance < math.huge and (allowParking or distance > 0) then return distance end
+    if not input then return end
+    local digits = input:match("^%s*(%d+)%s*$")
+    local direction = -1
+    if allowSide and not digits then
+      local side
+      side, digits = input:match("^%s*(%S+)%s+(%d+)%s*$")
+      direction = chargeDirections[side]
+    end
+    local distance = tonumber(digits)
+    if direction and distance and distance < math.huge and (allowParking or distance > 0) then
+      return direction * distance
+    end
   end
   local message = allowParking and "Введи число блоков налево или 0 для зарядки на парковке"
     or "Введи целое положительное число блоков"
+  local prompt = "Расстояние налево от парковки" .. (allowParking and " (0 — зарядка на парковке)" or "")
+  if allowSide then
+    message = "Укажи сторону и положительное число блоков, например left 3 или right 3"
+    prompt = "Сторона и расстояние от парковки (left 3 / right 3)"
+  end
   if edit then
-    io.write("Расстояние налево от парковки" .. (allowParking and " (0 — зарядка на парковке)" or "") .. ": ")
+    io.write(prompt .. ": ")
     local input = io.read("*l")
     if not input or not input:find("%S") then return end
-    local distance = assert(parse(input), message)
+    local offset = assert(parse(input), message)
+    local distance = tostring(math.abs(offset))
     local file = assert(io.open(path, "w"))
-    assert(file:write(tostring(distance), "\n"))
+    assert(file:write(offset > 0 and "right " .. distance or distance, "\n"))
     assert(file:flush())
     file:close()
-    print(distance == 0 and "Зарядка на парковке. Порог — ниже 30%."
-      or ("Расстояние налево: %s блоков. Порог — ниже 30%%."):format(tostring(distance)))
+    print(offset == 0 and "Зарядка на парковке. Порог — ниже 30%."
+      or ("Расстояние %s: %s блоков. Порог — ниже 30%%."):format(chargerSide(offset), distance))
     return
   end
   local file = io.open(path, "r")
   if not file then return allowParking and 0 or nil end
-  local distance = parse(file:read("*l"))
+  local offset = parse(file:read("*l"))
   file:close()
-  return assert(distance, message .. " (режим charge)")
+  return assert(offset, message .. " (режим charge)")
 end
 
-function farm.recharger(machine, distance, logPath)
-  if not distance then return function() end end
+function farm.recharger(machine, offset, logPath)
+  if not offset then return function() end end
 
   local function step(phase, action, ...)
     local ok, err = pcall(action, ...)
@@ -93,10 +115,11 @@ function farm.recharger(machine, distance, logPath)
   return function()
     local capacity = computer.maxEnergy()
     if computer.energy() >= capacity * 0.30 then return end
-    print(distance == 0 and "Заряд ниже 30%. Возвращаюсь на парковку для зарядки."
-      or ("Заряд ниже 30%%. Еду к заряднику: %s блоков налево от парковки."):format(tostring(distance)))
+    print(offset == 0 and "Заряд ниже 30%. Возвращаюсь на парковку для зарядки."
+      or ("Заряд ниже 30%%. Еду к заряднику: %s блоков %s от парковки.")
+        :format(tostring(math.abs(offset)), chargerSide(offset)))
     step("возврат с грядки на парковку", machine.home, 4)
-    if distance > 0 then step("путь от парковки до зарядника", machine.toCharger, distance, 4) end
+    if offset ~= 0 then step("путь от парковки до зарядника", machine.toCharger, offset, 4) end
     local charged
     local ok, failure = pcall(step, "ожидание у зарядника", function()
       charged = waitForCharge(capacity)
@@ -244,9 +267,9 @@ function farm.robot()
     face(0, attempts)
   end
 
-  function machine.toCharger(distance, attempts)
+  function machine.toCharger(offset, attempts)
     assert(row == 4 and col == 2 and facing == 0, "Робот должен быть на парковке лицом к клетке 8")
-    go(4, 2 - distance, attempts)
+    go(4, 2 + offset, attempts)
   end
 
   function machine.atParkingSide(direction, action)

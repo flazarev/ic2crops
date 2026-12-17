@@ -4,19 +4,19 @@ local mode, host = ...
 local chargePath = "/home/ore_farm/lower-charge-distance"
 
 if mode == "charge" then
-  farm.chargeSettings(chargePath, true, false)
+  farm.chargeSettings(chargePath, true, false, true)
   return
 end
 
 assert(mode == "observe" or mode == "once" or mode == "run",
   "Режимы: charge | observe|once|run АДРЕС_МОДЕМА_ПК")
-local distance = mode ~= "observe" and farm.chargeSettings(chargePath, false, false) or nil
+local chargeOffset = mode ~= "observe" and farm.chargeSettings(chargePath, false, false, true) or nil
 local scan = farm.client(host)
 local machine = farm.robot()
 local robot, up = machine.robot, machine.sides.up
 local air = "minecraft:air"
 
-local rechargeIfLow = farm.recharger(machine, distance, "/home/ore_farm/lower-charge.log")
+local rechargeIfLow = farm.recharger(machine, chargeOffset, "/home/ore_farm/lower-charge.log")
 
 -- Блоки, поставленные ранней версией, можно снять, но они больше не используются как опоры.
 local managed = {{name = "minecraft:iron_block"}, {name = "minecraft:gold_block"}}
